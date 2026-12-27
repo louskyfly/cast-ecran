@@ -6,6 +6,8 @@ import android.content.Intent;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.PowerManager;
@@ -22,6 +24,8 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import java.io.File;
 
 /**
  * Émetteur Cast Écran : saisie du code de la tablette, demande
@@ -42,6 +46,22 @@ public class MainActivity extends Activity {
     private Button forgetButton;
     private Button listenButton;
     private TextView controlStatusView;
+    private TextView updateStatusView;
+    private Button updateButton;
+    private Button checkUpdateButton;
+    private Updater updater;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private String pendingUpdateUrl;
+    private long pendingUpdateVersionCode = -1;
+    /** Vérification périodique tant que l'app est ouverte : 6 heures. */
+    private static final long UPDATE_CHECK_PERIOD_MS = 6L * 60 * 60 * 1000;
+    private final Runnable periodicUpdateCheck = new Runnable() {
+        @Override
+        public void run() {
+            checkForUpdate(false);
+            mainHandler.postDelayed(this, UPDATE_CHECK_PERIOD_MS);
+        }
+    };
 
     private static final String PREFS = "cast-ecran";
     private static final String PREF_CODE = "code-appairage";
@@ -171,6 +191,41 @@ public class MainActivity extends Activity {
         forgetButton.setOnClickListener(v -> forgetPairing());
         root.addView(forgetButton, topMargin());
 
+        updater = new Updater(this);
+
+        updateStatusView = new TextView(this);
+        updateStatusView.setText("Version installée : " + updater.installedVersionName()
+                + ". L'app vérifie toute seule si une nouvelle version existe "
+                + "(au lancement, puis toutes les 6 heures tant qu'elle est ouverte).");
+        updateStatusView.setTextColor(0xFFC9C9C9);
+        updateStatusView.setTextSize(16);
+        LinearLayout.LayoutParams updateLp = topMargin();
+        updateLp.topMargin = dp(26);
+        root.addView(updateStatusView, updateLp);
+
+        updateButton = makeButton("⬆️ Mettre à jour", true);
+        updateButton.setVisibility(View.GONE);
+        updateButton.setOnClickListener(v -> startUpdateDownload());
+        root.addView(updateButton, topMargin());
+
+        checkUpdateButton = makeButton("Vérifier les mises à jour", false);
+        checkUpdateButton.setOnClickListener(v -> checkForUpdate(true));
+        root.addView(checkUpdateButton, topMargin());
+
+        TextView updateHelp = new TextView(this);
+        updateHelp.setText("Mise à jour sans repasser par le navigateur : quand une "
+                + "nouvelle version est publiée, le bouton « Mettre à jour » apparaît "
+                + "ici, le téléchargement se fait dans l'app, et Android ouvre sa "
+                + "fenêtre d'installation. Vérité : hors Play Store, aucune app ne "
+                + "peut se mettre à jour en silence, Android te demandera toujours "
+                + "de confirmer, et la première fois d'autoriser Cast Écran à "
+                + "installer des applis. L'appairage et le contrôle activé sont "
+                + "conservés après la mise à jour. Le site de la tablette, lui, se "
+                + "met à jour tout seul à chaque ouverture.");
+        updateHelp.setTextColor(0xFF8A8A8A);
+        updateHelp.setTextSize(14);
+        root.addView(updateHelp, topMargin());
+
         TextView security = new TextView(this);
         security.setText("🔒 Sécurité : le code ne sert qu'une fois, ensuite "
                 + "tes appareils se reconnaissent tout seuls. Mais qui a ce code "
@@ -216,6 +271,9 @@ public class MainActivity extends Activity {
 
         setContentView(frame);
         refreshListenButton();
+        // Mise à jour intégrée : vérification au lancement, puis périodique.
+        checkForUpdate(false);
+        mainHandler.postDelayed(periodicUpdateCheck, UPDATE_CHECK_PERIOD_MS);
         ListenerService.startIfEnabled(this);
         handleAutoWake(getIntent());
     }
@@ -249,6 +307,63 @@ public class MainActivity extends Activity {
         setStatus("Ta tablette cherche ce téléphone : touche « Commencer » "
                 + "sur la fenêtre Android pour lancer le cast.");
         askCapture();
+    }
+
+    /** Vérifie la release GitHub ; manual = bouton touché par Lou. */
+    private void checkForUpdate(boolean manual) {
+        if (updater == null) return;
+        if (manual) {
+            updateStatusView.setText("Vérification des mises à jour…");
+        }
+        updater.checkForUpdate(mainHandler, (available, remoteCode, downloadUrl, message) -> {
+            if (isFinishing() || isDestroyed()) return;
+            pendingUpdateUrl = available ? downloadUrl : null;
+            pendingUpdateVersionCode = available ? remoteCode : -1;
+            updateButton.setVisibility(available ? View.VISIBLE : View.GONE);
+            // En vérification automatique, on n'écrase pas un message de
+            // cast en cours pour dire « à jour » ; on ne parle que si une
+            // nouvelle version existe, ou si Lou a demandé la vérification.
+            if (available || manual) {
+                updateStatusView.setText(message);
+            }
+        });
+    }
+
+    private void startUpdateDownload() {
+        if (pendingUpdateUrl == null) {
+            checkForUpdate(true);
+            return;
+        }
+        updateButton.setEnabled(false);
+        updateStatusView.setText("Téléchargement de la mise à jour…");
+        updater.downloadUpdate(pendingUpdateUrl, pendingUpdateVersionCode, mainHandler,
+                new Updater.ProgressCallback() {
+                    @Override
+                    public void onProgress(int percent, String message) {
+                        updateStatusView.setText(message);
+                    }
+
+                    @Override
+                    public void onDone(File apkFile) {
+                        updateButton.setEnabled(true);
+                        boolean launched = updater.installUpdate(apkFile);
+                        updateStatusView.setText(launched
+                                ? "Mise à jour téléchargée : confirme l'installation "
+                                        + "dans la fenêtre Android. L'app redémarrera "
+                                        + "sur la nouvelle version, appairage conservé."
+                                : "Mise à jour téléchargée. Android demande d'abord "
+                                        + "d'autoriser Cast Écran à installer des applis : "
+                                        + "active l'autorisation dans l'écran qui s'ouvre, "
+                                        + "reviens ici et retouche « Mettre à jour » "
+                                        + "(pas de nouveau téléchargement).");
+                    }
+
+                    @Override
+                    public void onError(String message) {
+                        updateButton.setEnabled(true);
+                        updateStatusView.setText(message);
+                    }
+                });
     }
 
     private void toggleListening() {
@@ -496,6 +611,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        mainHandler.removeCallbacks(periodicUpdateCheck);
         hideVeil();
         super.onDestroy();
     }

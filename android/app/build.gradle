@@ -2,6 +2,15 @@ plugins {
     id "com.android.application"
 }
 
+// Mise à jour intégrée : le workflow GitHub fournit un versionCode
+// croissant à chaque build (secondes epoch) et le publie dans les
+// notes de la release apk-latest ; l'APK installé compare avec le sien.
+// En local, sans ces variables, version de développement 1 / "1.0-dev".
+def castVersionCode = (System.getenv("CAST_VERSION_CODE") ?: "1").toInteger()
+def castVersionName = System.getenv("CAST_VERSION_NAME") ?: "1.0-dev"
+def castBuildTimeMs = (System.getenv("CAST_BUILD_TIME_MS")
+        ?: String.valueOf(System.currentTimeMillis())).toLong()
+
 android {
     namespace "io.github.louskyfly.castecran"
     compileSdk 34
@@ -10,8 +19,13 @@ android {
         applicationId "io.github.louskyfly.castecran"
         minSdk 26
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        versionCode castVersionCode
+        versionName castVersionName
+        buildConfigField "long", "BUILD_TIME_MS", "${castBuildTimeMs}L"
+    }
+
+    buildFeatures {
+        buildConfig true
     }
 
     buildTypes {
@@ -42,4 +56,7 @@ dependencies {
     implementation "io.getstream:stream-webrtc-android:1.3.10"
     // Client MQTT (signalisation via broker public gratuit, wss).
     implementation "org.eclipse.paho:org.eclipse.paho.client.mqttv3:1.2.5"
+    // FileProvider pour la mise à jour intégrée (APK téléchargé partagé
+    // avec l'installateur Android).
+    implementation "androidx.core:core:1.13.1"
 }

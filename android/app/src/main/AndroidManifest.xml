@@ -12,6 +12,10 @@
     <!-- Écran noir total de secours : luminosité système au minimum,
          seulement si Lou autorise « modifier les réglages système ». -->
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+    <!-- Mise à jour intégrée : lancer l'installation de l'APK téléchargé
+         depuis la release GitHub. Android demande toujours confirmation,
+         et l'autorisation « installer des applis » la première fois. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- Boutons Instagram / YouTube de la tablette : visibilité des
          applis officielles pour pouvoir les ouvrir (Android 11+). -->
@@ -57,6 +61,18 @@
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
+
+        <!-- Mise à jour intégrée : partage l'APK téléchargé avec
+             l'installateur Android (dossier privé de l'app seulement). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="io.github.louskyfly.castecran.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <!-- Contrôle tactile depuis la tablette : activé par Lou lui-même
              dans Réglages > Accessibilité. -->

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Mise à jour intégrée : seul le dossier privé externe de l'app
+     (où l'APK de mise à jour est téléchargé) est partageable avec
+     l'installateur Android, rien d'autre. -->
+<paths>
+    <external-files-path name="updates" path="." />
+    <files-path name="internal" path="." />
+</paths>
