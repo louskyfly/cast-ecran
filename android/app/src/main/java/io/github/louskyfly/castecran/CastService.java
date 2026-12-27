@@ -33,7 +33,9 @@ import org.webrtc.MediaConstraints;
 import org.webrtc.MediaStream;
 import org.webrtc.PeerConnection;
 import org.webrtc.PeerConnectionFactory;
+import org.webrtc.RtpParameters;
 import org.webrtc.RtpReceiver;
+import org.webrtc.RtpSender;
 import org.webrtc.ScreenCapturerAndroid;
 import org.webrtc.SdpObserver;
 import org.webrtc.SessionDescription;
@@ -192,14 +194,18 @@ public class CastService extends Service {
         wm.getDefaultDisplay().getRealMetrics(metrics);
         int width = metrics.widthPixels;
         int height = metrics.heightPixels;
-        int maxWidth = 1280;
+        // Basse latence : on privilégie fluidité et réactivité sur la
+        // netteté. Plafond 1080 px de large, capture à 60 i/s ; WebRTC
+        // baisse ensuite résolution/débit tout seul si le Wi-Fi faiblit
+        // (degradationPreference MAINTAIN_FRAMERATE ci-dessous).
+        int maxWidth = 1080;
         if (width > maxWidth) {
             height = Math.round(height * (maxWidth / (float) width));
             width = maxWidth;
         }
         width -= width % 2;
         height -= height % 2;
-        capturer.startCapture(width, height, 30);
+        capturer.startCapture(width, height, 60);
 
         VideoTrack videoTrack = factory.createVideoTrack("screen", videoSource);
 
@@ -248,7 +254,89 @@ public class CastService extends Service {
         });
         List<String> streamIds = new ArrayList<>();
         streamIds.add("cast-stream");
-        peerConnection.addTrack(videoTrack, streamIds);
+        RtpSender sender = peerConnection.addTrack(videoTrack, streamIds);
+        applyLowLatencyParams(sender);
+    }
+
+    /**
+     * Encodage basse latence : 60 i/s visées, débit généreux mais borné,
+     * et en cas de Wi-Fi faible on garde la fluidité en baissant la
+     * résolution plutôt que l'inverse. L'encodeur matériel est déjà
+     * préféré par DefaultVideoEncoderFactory.
+     */
+    private void applyLowLatencyParams(RtpSender sender) {
+        try {
+            RtpParameters params = sender.getParameters();
+            params.degradationPreference =
+                    RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE;
+            for (RtpParameters.Encoding encoding : params.encodings) {
+                encoding.maxFramerate = 60;
+                encoding.minBitrateBps = 1_500_000;
+                encoding.maxBitrateBps = 10_000_000;
+            }
+            sender.setParameters(params);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * Préférence codec : H.264 (matériel sur la plupart des téléphones,
+     * le plus rapide à encoder/décoder) en premier dans l'offre SDP,
+     * VP8 ensuite en secours. Réordonne les payload types de la ligne
+     * m=video sans toucher au reste du SDP.
+     */
+    private String preferH264(String sdp) {
+        try {
+            String[] lines = sdp.split("\r\n");
+            java.util.Map<String, String> codecByPt = new java.util.HashMap<>();
+            int mIndex = -1;
+            for (int i = 0; i < lines.length; i++) {
+                String line = lines[i];
+                if (line.startsWith("m=video")) mIndex = i;
+                if (line.startsWith("a=rtpmap:")) {
+                    String rest = line.substring("a=rtpmap:".length());
+                    int space = rest.indexOf(' ');
+                    if (space > 0) {
+                        String pt = rest.substring(0, space);
+                        String codec = rest.substring(space + 1).split("/")[0];
+                        codecByPt.put(pt, codec.toUpperCase());
+                    }
+                }
+            }
+            if (mIndex < 0) return sdp;
+            String[] parts = lines[mIndex].split(" ");
+            if (parts.length < 4) return sdp;
+            List<String> pts = new ArrayList<>();
+            for (int i = 3; i < parts.length; i++) pts.add(parts[i]);
+            pts.sort((a, b) -> Integer.compare(codecRank(codecByPt.get(a)),
+                                               codecRank(codecByPt.get(b))));
+            StringBuilder rebuilt = new StringBuilder();
+            for (int i = 0; i < 3; i++) rebuilt.append(parts[i]).append(' ');
+            rebuilt.append(String.join(" ", pts));
+            lines[mIndex] = rebuilt.toString();
+            return String.join("\r\n", lines) + "\r\n";
+        } catch (Exception e) {
+            return sdp;
+        }
+    }
+
+    private int codecRank(String codec) {
+        if ("H264".equals(codec)) return 0;
+        if ("VP8".equals(codec)) return 1;
+        if ("VP9".equals(codec)) return 2;
+        if ("AV1".equals(codec)) return 3;
+        return 4; // rtx, red, ulpfec... restent après les codecs vidéo
+    }
+
+    /** Dit à la tablette si le contrôle tactile est activé ici. */
+    private void publishControlStatus() {
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", "control-status");
+            msg.put("enabled", ControlService.isEnabled());
+            publish(msg);
+        } catch (Exception ignored) {
+        }
     }
 
     private void connectMqtt() throws Exception {
@@ -282,6 +370,7 @@ public class CastService extends Service {
                     report("Impossible de s'abonner au canal de la tablette.");
                     return;
                 }
+                publishControlStatus();
                 createOffer();
             }
 
@@ -306,9 +395,9 @@ public class CastService extends Service {
                 try {
                     JSONObject msg = new JSONObject();
                     msg.put("type", "offer");
-                    msg.put("sdp", sdp.description);
+                    msg.put("sdp", preferH264(sdp.description));
                     publish(msg);
-                    report("Connexion à la tablette (code " + code + ")…");
+                    report("Connexion à ta tablette…");
                 } catch (Exception e) {
                     report("Erreur pendant l'envoi de l'offre de connexion.");
                 }
@@ -363,6 +452,17 @@ public class CastService extends Service {
                 }
             } else if ("bye".equals(type)) {
                 report("La tablette a fermé la réception.");
+            } else if ("hello".equals(type)) {
+                publishControlStatus();
+            } else if ("control".equals(type)) {
+                // Commande tactile de la tablette : exécution immédiate,
+                // sans regroupement, pour un contrôle réactif.
+                ControlService control = ControlService.getInstance();
+                if (control != null) {
+                    control.handleControl(msg);
+                } else {
+                    publishControlStatus();
+                }
             }
         } catch (Exception ignored) {
         }

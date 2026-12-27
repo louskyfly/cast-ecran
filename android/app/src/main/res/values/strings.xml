@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_description">Permet de contrôler ce téléphone au toucher depuis la tablette appairée avec Cast Écran : toucher, glisser, appui long, retour, accueil, récentes. Ne lit pas le contenu de l\'écran.</string>
+</resources>

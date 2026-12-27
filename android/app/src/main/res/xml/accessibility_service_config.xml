@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Configuration du service de contrôle Cast Écran.
+  canPerformGestures=true est indispensable pour tap / swipe / appui long.
+  canRetrieveWindowContent=false : le service ne lit pas le contenu de
+  l'écran, il exécute uniquement les gestes envoyés par la tablette appairée.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="false"
+    android:description="@string/accessibility_description"
+    android:notificationTimeout="100" />

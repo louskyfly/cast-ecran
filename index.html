@@ -51,10 +51,37 @@
     margin: 6px 0 2px; font-variant-numeric: tabular-nums; }
   #codeBox .hint { color: #a8a8a8; font-size: 14px; line-height: 1.45; }
   #stage { position: relative; flex: 1; min-height: 220px; margin-top: 18px; background: #000;
-    border: 1px solid #262626; border-radius: 18px; overflow: hidden; }
-  #remote { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+    border: 1px solid #262626; border-radius: 18px; overflow: hidden; touch-action: none; }
+  #stage:fullscreen { border: 0; border-radius: 0; margin: 0; width: 100%; height: 100%; }
+  #remote { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000;
+    touch-action: none; user-select: none; -webkit-user-select: none; }
   #stageEmpty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-    color: #8a8a8a; text-align: center; padding: 24px; line-height: 1.5; }
+    color: #8a8a8a; text-align: center; padding: 24px; line-height: 1.5; pointer-events: none; }
+  /* Barre de contrôle discrète, par-dessus l'image */
+  #ctrlBar { position: absolute; left: 50%; transform: translateX(-50%);
+    bottom: calc(12px + env(safe-area-inset-bottom)); display: none; gap: 8px; z-index: 5;
+    background: rgba(10,10,10,.55); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    border: 1px solid rgba(255,255,255,.16); border-radius: 999px; padding: 6px; }
+  #ctrlBar.on { display: flex; }
+  #ctrlBar button { background: transparent; color: #fff; border: 0; border-radius: 999px;
+    min-width: 52px; height: 44px; padding: 0 14px; font-size: 19px; line-height: 1; }
+  #ctrlBar button:active { background: rgba(255,255,255,.18); transform: none; }
+  #ctrlHint { position: absolute; top: calc(12px + env(safe-area-inset-top)); left: 12px;
+    z-index: 5; display: none; max-width: calc(100% - 140px);
+    background: rgba(10,10,10,.55); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    border: 1px solid rgba(255,255,255,.16); border-radius: 999px; padding: 8px 16px;
+    font-size: 13px; color: #e8e8e8; text-align: center; pointer-events: none; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; }
+  #ctrlHint.on { display: block; }
+  #latency { position: absolute; top: calc(12px + env(safe-area-inset-top)); right: 12px; z-index: 5;
+    display: none; background: rgba(10,10,10,.45); border: 1px solid rgba(255,255,255,.14);
+    border-radius: 999px; padding: 5px 11px; font-size: 12px; color: #cfcfcf;
+    pointer-events: none; font-variant-numeric: tabular-nums; }
+  #latency.on { display: block; }
+  .touch-dot { position: absolute; width: 34px; height: 34px; margin: -17px 0 0 -17px; z-index: 4;
+    border: 2px solid rgba(255,255,255,.85); border-radius: 50%; pointer-events: none;
+    animation: touchpop .45s ease-out forwards; }
+  @keyframes touchpop { from { transform: scale(.45); opacity: 1; } to { transform: scale(1.25); opacity: 0; } }
   .row { display: flex; gap: 12px; margin-top: 16px; flex-wrap: wrap; }
   .btn { flex: 1; min-width: 150px; background: #fff; color: #000; border: 0; border-radius: 999px;
     padding: 16px 20px; font-size: 16px; font-weight: 700; }
@@ -85,10 +112,10 @@
 <!-- Choix du rôle -->
 <main id="home">
   <h1>Cast Écran</h1>
-  <p class="sub">L'écran de ton téléphone sur ta tablette, en direct, sans compte. Les deux appareils doivent être sur le même Wi-Fi pour une image fluide.</p>
+  <p class="sub">L'écran de ton téléphone sur ta tablette, en direct et contrôlable au toucher, sans compte. Les deux appareils doivent être sur le même Wi-Fi pour une image fluide.</p>
   <button class="role" id="btnReceive">
-    <strong>📺 Recevoir sur la tablette</strong>
-    <span>À ouvrir sur la tablette. Un code à 6 chiffres s'affiche, l'écran du téléphone arrive en plein écran.</span>
+    <strong>📺 Recevoir et contrôler sur la tablette</strong>
+    <span>À ouvrir sur la tablette. La première fois, un code à 6 chiffres à taper dans l'APK du téléphone. Ensuite c'est mémorisé : connexion automatique, plein écran, tu touches l'image pour contrôler le téléphone.</span>
   </button>
   <button class="role" id="btnSend">
     <strong>📱 Envoyer depuis le téléphone</strong>
@@ -97,27 +124,38 @@
   <div class="note">
     <strong>Pourquoi un APK sur le téléphone :</strong> Chrome mobile ne sait pas partager l'écran depuis un site, c'est une limite d'Android. L'APK Cast Écran fait l'envoi en natif, la tablette reste sur ce site. Et pour l'écran éteint : impossible même en natif sans root, Android coupe la capture. Le contournement : le bouton « Écran noir » de l'APK, voile noir plein écran, téléphone éveillé sans rien afficher.
   </div>
+  <div class="note">
+    <strong>🔒 Sécurité, simplement :</strong> le code ne sert qu'une fois, ensuite tes appareils se reconnaissent tout seuls. Mais qui a ce code peut voir et contrôler ton téléphone : ne le partage avec personne. Et le contrôle ne marche que si tu l'as activé toi-même dans l'APK du téléphone (accessibilité Android).
+  </div>
 </main>
 
 <!-- Réception (tablette) -->
 <section class="panel" id="panelReceive">
   <div class="topbar">
     <button class="back" id="backReceive" aria-label="Retour">‹</button>
-    <h2>Recevoir sur la tablette</h2>
+    <h2>Recevoir et contrôler</h2>
   </div>
-  <div class="status"><span class="dot wait" id="dotReceive"></span><span id="statusReceive">Préparation du code…</span></div>
+  <div class="status"><span class="dot wait" id="dotReceive"></span><span id="statusReceive">Préparation…</span></div>
   <div id="codeBox">
-    <div class="lbl">Code à taper sur le téléphone</div>
+    <div class="lbl">Code à taper une seule fois sur le téléphone</div>
     <div id="bigCode">······</div>
-    <div class="hint">Ouvre l'APK Cast Écran sur ton téléphone, puis tape ce code.</div>
+    <div class="hint">Ouvre l'APK Cast Écran sur ton téléphone et tape ce code. Ensuite il est mémorisé des deux côtés : plus rien à taper. Ne partage ce code avec personne, il donne le contrôle de ton téléphone.</div>
   </div>
   <div id="stage">
     <video id="remote" autoplay playsinline></video>
     <div id="stageEmpty">En attente de l'écran du téléphone…</div>
+    <div id="ctrlHint">Touche l'image pour contrôler le téléphone</div>
+    <div id="latency" title="Délai estimé de l'image">≈ … ms</div>
+    <div id="ctrlBar">
+      <button id="btnCtrlBack" aria-label="Retour sur le téléphone" title="Retour">‹</button>
+      <button id="btnCtrlHome" aria-label="Accueil du téléphone" title="Accueil">●</button>
+      <button id="btnCtrlRecents" aria-label="Applis récentes du téléphone" title="Récentes">▢</button>
+      <button id="btnCtrlFullscreen" aria-label="Plein écran" title="Plein écran">⛶</button>
+    </div>
   </div>
   <div class="row">
     <button class="btn" id="btnFullscreen">Plein écran</button>
-    <button class="btn ghost" id="btnNewCode">Nouveau code</button>
+    <button class="btn ghost" id="btnChangeDevice">Changer d'appareil</button>
   </div>
 </section>
 
@@ -132,11 +170,9 @@
     <a class="btn" id="btnApk" href="https://github.com/louskyfly/cast-ecran/releases/download/apk-latest/cast-ecran.apk" style="text-align:center;text-decoration:none">Télécharger l'APK Cast Écran</a>
   </div>
   <div class="note" style="margin-top:18px">
-    <strong>Comment ça marche :</strong> installe l'APK sur ton téléphone (autorise l'installation depuis ton navigateur quand Android le demande), ouvre-le, tape le code à 6 chiffres affiché sur la tablette, touche « Partager mon écran » et accepte. Ton écran arrive ici, sur la tablette. Bouton « Écran noir » dans l'APK pour ne rien afficher sur le téléphone pendant le cast.
+    <strong>Comment ça marche :</strong> installe l'APK sur ton téléphone (autorise l'installation depuis ton navigateur quand Android le demande), ouvre-le, tape le code à 6 chiffres affiché sur la tablette — une seule fois, ensuite il est mémorisé — touche « Partager mon écran » et accepte. Ton écran arrive ici, sur la tablette, et tu le contrôles au toucher. Dans l'APK, touche aussi « Activer le contrôle » une fois pour autoriser les touches depuis la tablette. Bouton « Écran noir » dans l'APK pour ne rien afficher sur le téléphone pendant le cast.
   </div>
 </section>
-
-</div>
 
 <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
@@ -149,6 +185,36 @@ let pc = null;
 let currentCode = null;
 let remoteSet = false;
 let pendingCandidates = [];
+let live = false;            // image du téléphone reçue
+let controlEnabled = null;   // null = inconnu, true/false = réponse du téléphone
+let latencyTimer = null;
+let lastJitter = null;       // dernier relevé jitterBufferDelay / emittedCount
+
+/* Appairage mémorisé : le code n'est tapé qu'une fois. */
+const LS_CODE = "cast-ecran-code";
+const LS_PAIRED = "cast-ecran-paired";
+function savedCode() {
+  try {
+    const c = localStorage.getItem(LS_CODE);
+    return c && /^\d{6}$/.test(c) ? c : null;
+  } catch (e) { return null; }
+}
+function isPaired() {
+  try { return localStorage.getItem(LS_PAIRED) === "1" && !!savedCode(); }
+  catch (e) { return false; }
+}
+function rememberCode(code) {
+  try { localStorage.setItem(LS_CODE, code); } catch (e) {}
+}
+function markPaired() {
+  try { localStorage.setItem(LS_PAIRED, "1"); } catch (e) {}
+}
+function forgetPairing() {
+  try {
+    localStorage.removeItem(LS_CODE);
+    localStorage.removeItem(LS_PAIRED);
+  } catch (e) {}
+}
 
 function setStatus(text, state) {
   $("statusReceive").textContent = text;
@@ -164,7 +230,11 @@ function cleanupReceiver() {
   if (mqttClient) { try { mqttClient.end(true); } catch (e) {} mqttClient = null; }
   remoteSet = false;
   pendingCandidates = [];
+  live = false;
+  controlEnabled = null;
+  stopLatencyMeter();
   $("remote").srcObject = null;
+  updateControlUi();
 }
 function topic(code, dir) { return "lou-cast-ecran/" + code + "/" + dir; }
 function publish(msg) {
@@ -174,14 +244,24 @@ function publish(msg) {
 }
 
 /* ================= Réception (tablette) ================= */
-function startReceiver() {
+/* forceNew = true : nouvel appairage (bouton « Changer d'appareil »).
+   Sinon, le code mémorisé est réutilisé et la connexion est automatique. */
+function startReceiver(forceNew) {
   cleanupReceiver();
   show("receive");
-  currentCode = String(Math.floor(100000 + Math.random() * 900000));
+  if (forceNew) forgetPairing();
+  const known = savedCode();
+  currentCode = known || String(Math.floor(100000 + Math.random() * 900000));
+  if (!known) rememberCode(currentCode);
+  const paired = isPaired();
+  // Une fois appairé, le code ne s'affiche plus : rien à taper, rien à montrer.
+  $("codeBox").style.display = paired ? "none" : "block";
   $("bigCode").textContent = currentCode;
   $("stageEmpty").style.display = "flex";
-  $("stageEmpty").textContent = "En attente de l'écran du téléphone…";
-  setStatus("Création du code…", "wait");
+  $("stageEmpty").textContent = paired
+    ? "En attente de ton téléphone… Ouvre l'APK Cast Écran et touche « Partager mon écran », la connexion se fait toute seule."
+    : "En attente de l'écran du téléphone…";
+  setStatus(paired ? "Reconnexion automatique à ton téléphone…" : "Création du code…", "wait");
   if (typeof mqtt === "undefined") {
     setStatus("La bibliothèque de connexion n'a pas chargé. Vérifie ta connexion internet puis recharge la page.", "err");
     return;
@@ -194,7 +274,12 @@ function startReceiver() {
   });
   mqttClient.on("connect", () => {
     mqttClient.subscribe(topic(currentCode, "to-tablet"), { qos: 0 });
-    setStatus("Prêt. Tape le code " + currentCode + " dans l'APK Cast Écran sur ton téléphone.", "wait");
+    // Demande au téléphone si le contrôle tactile est activé chez lui.
+    publish({ type: "hello" });
+    if (live) return;
+    setStatus(paired
+      ? "Prêt, appairage mémorisé. Ouvre l'APK sur ton téléphone et touche « Partager mon écran » : ça se connecte tout seul."
+      : "Prêt. Tape le code " + currentCode + " dans l'APK Cast Écran sur ton téléphone, une seule fois.", "wait");
   });
   mqttClient.on("message", (t, payload) => {
     let msg;
@@ -202,7 +287,7 @@ function startReceiver() {
     handleSignal(msg);
   });
   mqttClient.on("reconnect", () => setStatus("Connexion au service perdue, reconnexion…", "wait"));
-  mqttClient.on("error", () => setStatus("Erreur de connexion au service de signalisation. Vérifie le Wi-Fi puis touche « Nouveau code ».", "err"));
+  mqttClient.on("error", () => setStatus("Erreur de connexion au service de signalisation. Vérifie le Wi-Fi, puis touche « Changer d'appareil » si ça dure.", "err"));
 }
 
 async function handleSignal(msg) {
@@ -216,7 +301,15 @@ async function handleSignal(msg) {
     pc.ontrack = ev => {
       $("remote").srcObject = ev.streams[0];
       $("stageEmpty").style.display = "none";
-      setStatus("En direct : tu vois l'écran du téléphone.", "ok");
+      live = true;
+      // Première connexion réussie : appairage mémorisé, le code disparaît.
+      markPaired();
+      $("codeBox").style.display = "none";
+      publish({ type: "hello" });
+      applyZeroBuffer();
+      startLatencyMeter();
+      updateControlUi();
+      setStatus("En direct : touche l'image pour contrôler le téléphone. Premier toucher = plein écran.", "ok");
       $("remote").play().catch(() => {});
     };
     pc.onicecandidate = ev => {
@@ -233,15 +326,19 @@ async function handleSignal(msg) {
       if (!pc) return;
       const st = pc.iceConnectionState;
       if (st === "disconnected" || st === "failed" || st === "closed") {
+        live = false;
+        stopLatencyMeter();
+        updateControlUi();
         $("remote").srcObject = null;
         $("stageEmpty").style.display = "flex";
-        $("stageEmpty").textContent = "Le téléphone a arrêté le partage. Il peut relancer avec le même code.";
-        setStatus("Partage arrêté. En attente d'une nouvelle connexion avec le code " + currentCode + ".", "wait");
+        $("stageEmpty").textContent = "Le téléphone a arrêté le partage. Il peut relancer depuis l'APK, la reconnexion est automatique.";
+        setStatus("Partage arrêté. En attente de ton téléphone, reconnexion automatique.", "wait");
       }
     };
     setStatus("Le téléphone se connecte…", "wait");
     try {
       await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp });
+      preferLowLatencyCodecs();
       remoteSet = true;
       for (const c of pendingCandidates) {
         try { await pc.addIceCandidate(c); } catch (e) {}
@@ -265,25 +362,217 @@ async function handleSignal(msg) {
       pendingCandidates.push(candidate);
     }
   } else if (msg.type === "bye") {
+    live = false;
+    stopLatencyMeter();
+    updateControlUi();
     $("remote").srcObject = null;
     $("stageEmpty").style.display = "flex";
-    $("stageEmpty").textContent = "Le téléphone a arrêté le partage. Il peut relancer avec le même code.";
-    setStatus("Partage arrêté. En attente d'une nouvelle connexion avec le code " + currentCode + ".", "wait");
+    $("stageEmpty").textContent = "Le téléphone a arrêté le partage. Il peut relancer depuis l'APK, la reconnexion est automatique.";
+    setStatus("Partage arrêté. En attente de ton téléphone, reconnexion automatique.", "wait");
+  } else if (msg.type === "control-status") {
+    controlEnabled = !!msg.enabled;
+    updateControlUi();
+    if (live && !controlEnabled) {
+      setStatus("En direct, mais le contrôle n'est pas activé sur le téléphone. Dans l'APK, touche « Activer le contrôle » et autorise Cast Écran dans les réglages d'accessibilité.", "wait");
+    } else if (live && controlEnabled) {
+      setStatus("En direct : touche l'image pour contrôler le téléphone. Premier toucher = plein écran.", "ok");
+    }
   }
 }
 
+/* ================= Basse latence, côté tablette =================
+   Aucun buffer ajouté : lecture immédiate des images reçues. */
+function applyZeroBuffer() {
+  if (!pc) return;
+  for (const receiver of pc.getReceivers()) {
+    try { receiver.playoutDelayHint = 0; } catch (e) {}
+    try { receiver.jitterBufferTarget = 0; } catch (e) {}
+  }
+}
+/* H.264 d'abord (matériel, le plus rapide), VP8 en secours. */
+function preferLowLatencyCodecs() {
+  try {
+    if (!pc || !window.RTCRtpReceiver || !RTCRtpReceiver.getCapabilities) return;
+    const caps = RTCRtpReceiver.getCapabilities("video");
+    if (!caps || !caps.codecs) return;
+    const rank = mime => {
+      const m = (mime || "").toLowerCase();
+      if (m.includes("h264")) return 0;
+      if (m.includes("vp8")) return 1;
+      if (m.includes("vp9")) return 2;
+      if (m.includes("av1")) return 3;
+      return 4;
+    };
+    const sorted = caps.codecs.slice().sort((a, b) => rank(a.mimeType) - rank(b.mimeType));
+    for (const transceiver of pc.getTransceivers()) {
+      if (transceiver.receiver && transceiver.receiver.track &&
+          transceiver.receiver.track.kind === "video" &&
+          transceiver.setCodecPreferences) {
+        transceiver.setCodecPreferences(sorted);
+      }
+    }
+  } catch (e) {}
+}
+/* Délai estimé, affiché discrètement : moitié du temps aller-retour
+   réseau + temps moyen passé dans le buffer de réception. C'est une
+   estimation, pas une mesure bout en bout au millième près. */
+function startLatencyMeter() {
+  stopLatencyMeter();
+  lastJitter = null;
+  const badge = $("latency");
+  badge.classList.add("on");
+  badge.textContent = "≈ … ms";
+  latencyTimer = setInterval(async () => {
+    if (!pc || !live) return;
+    try {
+      const stats = await pc.getStats();
+      let rtt = null, jitterDelay = null, emitted = null, fps = null;
+      stats.forEach(report => {
+        if (report.type === "candidate-pair" && report.state === "succeeded" &&
+            typeof report.currentRoundTripTime === "number") {
+          rtt = report.currentRoundTripTime;
+        }
+        if (report.type === "inbound-rtp" && report.kind === "video") {
+          if (typeof report.jitterBufferDelay === "number") jitterDelay = report.jitterBufferDelay;
+          if (typeof report.jitterBufferEmittedCount === "number") emitted = report.jitterBufferEmittedCount;
+          if (typeof report.framesPerSecond === "number") fps = report.framesPerSecond;
+        }
+      });
+      let bufferMs = 0;
+      if (jitterDelay !== null && emitted !== null) {
+        if (lastJitter && emitted > lastJitter.emitted) {
+          bufferMs = 1000 * (jitterDelay - lastJitter.delay) / (emitted - lastJitter.emitted);
+        }
+        lastJitter = { delay: jitterDelay, emitted: emitted };
+      }
+      if (rtt === null && !bufferMs) return;
+      const estimate = Math.round((rtt ? rtt * 500 : 0) + Math.max(0, bufferMs));
+      badge.textContent = "≈ " + estimate + " ms" + (fps ? " · " + Math.round(fps) + " i/s" : "");
+    } catch (e) {}
+  }, 1000);
+}
+function stopLatencyMeter() {
+  if (latencyTimer) { clearInterval(latencyTimer); latencyTimer = null; }
+  lastJitter = null;
+  const badge = $("latency");
+  if (badge) badge.classList.remove("on");
+}
+
+/* ================= Contrôle tactile du téléphone =================
+   Toucher l'image = tap, glisser = swipe, appui long = appui long.
+   Coordonnées normalisées 0-1, envoyées par le même canal MQTT. */
+function updateControlUi() {
+  $("ctrlBar").classList.toggle("on", live);
+  const hint = $("ctrlHint");
+  if (!live) { hint.classList.remove("on"); return; }
+  hint.textContent = controlEnabled === false
+    ? "Contrôle non activé sur le téléphone : « Activer le contrôle » dans l'APK"
+    : "Touche l'image pour contrôler le téléphone";
+  hint.classList.add("on");
+}
+function sendControl(msg) {
+  msg.type = "control";
+  publish(msg);
+}
+/* Position normalisée 0-1 dans l'image réelle de la vidéo,
+   en tenant compte des bandes noires (object-fit: contain). */
+function normalizedPos(ev) {
+  const video = $("remote");
+  const rect = video.getBoundingClientRect();
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || !vh || !rect.width || !rect.height) return null;
+  const scale = Math.min(rect.width / vw, rect.height / vh);
+  const w = vw * scale, h = vh * scale;
+  const left = rect.left + (rect.width - w) / 2;
+  const top = rect.top + (rect.height - h) / 2;
+  const x = (ev.clientX - left) / w;
+  const y = (ev.clientY - top) / h;
+  if (x < 0 || x > 1 || y < 0 || y > 1) return null; // bande noire : pas un toucher téléphone
+  return { x: x, y: y };
+}
+function touchDot(ev) {
+  const stage = $("stage");
+  const rect = stage.getBoundingClientRect();
+  const dot = document.createElement("div");
+  dot.className = "touch-dot";
+  dot.style.left = (ev.clientX - rect.left) + "px";
+  dot.style.top = (ev.clientY - rect.top) + "px";
+  stage.appendChild(dot);
+  setTimeout(() => dot.remove(), 500);
+}
+function goFullscreen() {
+  const stage = $("stage");
+  if (document.fullscreenElement || !stage.requestFullscreen) return;
+  stage.requestFullscreen().catch(() => {});
+}
+function toggleFullscreen() {
+  if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
+  goFullscreen();
+}
+
+let touchStart = null;
+const stageEl = $("stage");
+stageEl.addEventListener("pointerdown", ev => {
+  if (!live || ev.target.closest("#ctrlBar")) return;
+  ev.preventDefault();
+  // Premier toucher sur l'image : plein écran vrai, bord à bord.
+  goFullscreen();
+  const pos = normalizedPos(ev);
+  if (!pos) { touchStart = null; return; }
+  touchStart = { id: ev.pointerId, x: pos.x, y: pos.y,
+                 clientX: ev.clientX, clientY: ev.clientY, time: Date.now() };
+  touchDot(ev);
+});
+stageEl.addEventListener("pointerup", ev => {
+  if (!live || !touchStart || ev.pointerId !== touchStart.id) return;
+  ev.preventDefault();
+  const start = touchStart;
+  touchStart = null;
+  const pos = normalizedPos(ev) || { x: start.x, y: start.y };
+  const dx = pos.x - start.x, dy = pos.y - start.y;
+  const dist = Math.hypot(dx, dy);
+  const duration = Date.now() - start.time;
+  if (dist > 0.03) {
+    // Glisser : swipe du point de départ au point d'arrivée.
+    sendControl({ action: "swipe", x1: start.x, y1: start.y, x2: pos.x, y2: pos.y,
+                  duration: Math.max(80, Math.min(1000, duration)) });
+  } else if (duration >= 500) {
+    sendControl({ action: "longpress", x: start.x, y: start.y });
+  } else {
+    sendControl({ action: "tap", x: start.x, y: start.y });
+  }
+});
+stageEl.addEventListener("pointercancel", () => { touchStart = null; });
+stageEl.addEventListener("contextmenu", ev => ev.preventDefault());
+
+/* Boutons discrets retour / accueil / récentes, sans toucher l'image. */
+function ctrlButton(id, action) {
+  const el = $(id);
+  el.addEventListener("pointerdown", ev => ev.stopPropagation());
+  el.addEventListener("click", ev => {
+    ev.stopPropagation();
+    if (live) sendControl({ action: action });
+  });
+}
+ctrlButton("btnCtrlBack", "back");
+ctrlButton("btnCtrlHome", "home");
+ctrlButton("btnCtrlRecents", "recents");
+$("btnCtrlFullscreen").addEventListener("pointerdown", ev => ev.stopPropagation());
+$("btnCtrlFullscreen").addEventListener("click", ev => {
+  ev.stopPropagation();
+  toggleFullscreen();
+});
+
 /* ================= Boutons ================= */
-$("btnReceive").addEventListener("click", startReceiver);
+$("btnReceive").addEventListener("click", () => startReceiver(false));
 $("btnSend").addEventListener("click", () => { cleanupReceiver(); show("send"); });
 $("backReceive").addEventListener("click", () => { cleanupReceiver(); show("home"); });
 $("backSend").addEventListener("click", () => show("home"));
-$("btnNewCode").addEventListener("click", startReceiver);
-$("btnFullscreen").addEventListener("click", () => {
-  const stage = $("stage");
-  if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
-  const target = $("remote").srcObject ? $("remote") : stage;
-  if (target.requestFullscreen) target.requestFullscreen().catch(() => {});
-});
+$("btnChangeDevice").addEventListener("click", () => startReceiver(true));
+$("btnFullscreen").addEventListener("click", toggleFullscreen);
+
+/* Déjà appairé : on va directement en réception, sans rien taper. */
+if (isPaired()) startReceiver(false);
 
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));

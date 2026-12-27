@@ -6,7 +6,9 @@ import android.content.Intent;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.content.SharedPreferences;
 import android.os.PowerManager;
+import android.provider.Settings;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.view.Gravity;
@@ -16,6 +18,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -32,6 +35,12 @@ public class MainActivity extends Activity {
     private Button shareButton;
     private Button veilButton;
     private Button stopButton;
+    private Button controlButton;
+    private Button forgetButton;
+    private TextView controlStatusView;
+
+    private static final String PREFS = "cast-ecran";
+    private static final String PREF_CODE = "code-appairage";
     private FrameLayout veil;
     private PowerManager.WakeLock veilWakeLock;
     private boolean casting = false;
@@ -53,9 +62,10 @@ public class MainActivity extends Activity {
         root.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("Envoie l'écran de ce téléphone vers la tablette. "
-                + "Ouvre le site Cast Écran sur la tablette, touche « Recevoir », "
-                + "puis tape ici le code à 6 chiffres affiché.");
+        sub.setText("Envoie l'écran de ce téléphone vers la tablette, "
+                + "et laisse la tablette le contrôler au toucher. "
+                + "La première fois, tape le code à 6 chiffres affiché sur la tablette. "
+                + "Ensuite il est mémorisé : plus rien à taper.");
         sub.setTextColor(0xFFA8A8A8);
         sub.setTextSize(16);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
@@ -74,10 +84,18 @@ public class MainActivity extends Activity {
         codeInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(6)});
         codeInput.setBackgroundColor(0xFF141414);
         codeInput.setPadding(dp(12), dp(16), dp(12), dp(16));
+        String savedCode = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getString(PREF_CODE, null);
+        if (savedCode != null && savedCode.length() == 6) {
+            codeInput.setText(savedCode);
+        }
         root.addView(codeInput);
 
         statusView = new TextView(this);
-        statusView.setText("Tape le code affiché sur la tablette.");
+        statusView.setText(savedCode != null
+                ? "Appairé à ta tablette : touche « Partager mon écran », "
+                        + "la connexion se fait toute seule."
+                : "Tape le code affiché sur la tablette, une seule fois.");
         statusView.setTextColor(0xFFC9C9C9);
         statusView.setTextSize(16);
         LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
@@ -100,6 +118,42 @@ public class MainActivity extends Activity {
         stopButton.setOnClickListener(v -> stopCast());
         root.addView(stopButton, topMargin());
 
+        controlStatusView = new TextView(this);
+        controlStatusView.setTextColor(0xFFC9C9C9);
+        controlStatusView.setTextSize(16);
+        LinearLayout.LayoutParams controlLp = topMargin();
+        controlLp.topMargin = dp(26);
+        root.addView(controlStatusView, controlLp);
+
+        controlButton = makeButton("Activer le contrôle depuis la tablette", false);
+        controlButton.setOnClickListener(v -> openAccessibilitySettings());
+        root.addView(controlButton, topMargin());
+
+        TextView controlHelp = new TextView(this);
+        controlHelp.setText("Le contrôle se fait par l'accessibilité Android, "
+                + "à activer une seule fois : touche le bouton ci-dessus, "
+                + "cherche « Cast Écran » dans la liste (souvent dans "
+                + "« Applications installées »), puis active l'interrupteur. "
+                + "Ensuite, toucher l'image sur la tablette touchera ce téléphone. "
+                + "Sans cette activation, la tablette voit l'écran mais ne peut pas le contrôler.");
+        controlHelp.setTextColor(0xFF8A8A8A);
+        controlHelp.setTextSize(14);
+        root.addView(controlHelp, topMargin());
+
+        forgetButton = makeButton("Oublier l'appairage", false);
+        forgetButton.setVisibility(savedCode != null ? View.VISIBLE : View.GONE);
+        forgetButton.setOnClickListener(v -> forgetPairing());
+        root.addView(forgetButton, topMargin());
+
+        TextView security = new TextView(this);
+        security.setText("🔒 Sécurité : le code ne sert qu'une fois, ensuite "
+                + "tes appareils se reconnaissent tout seuls. Mais qui a ce code "
+                + "peut voir et contrôler ce téléphone : ne le partage avec personne. "
+                + "Le contrôle ne marche que si tu l'actives toi-même ci-dessus.");
+        security.setTextColor(0xFF8A8A8A);
+        security.setTextSize(14);
+        root.addView(security, topMargin());
+
         TextView note = new TextView(this);
         note.setText("Écran noir : le téléphone reste allumé mais n'affiche rien, "
                 + "comme éteint, et le cast continue. Touche l'écran pour ressortir. "
@@ -111,8 +165,12 @@ public class MainActivity extends Activity {
         noteLp.topMargin = dp(26);
         root.addView(note, noteLp);
 
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(0xFF050505);
+        scroll.addView(root);
+
         FrameLayout frame = new FrameLayout(this);
-        frame.addView(root);
+        frame.addView(scroll);
 
         veil = new FrameLayout(this);
         veil.setBackgroundColor(0xFF000000);
@@ -182,6 +240,9 @@ public class MainActivity extends Activity {
             return;
         }
         String code = codeInput.getText().toString().trim();
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(PREF_CODE, code).apply();
+        forgetButton.setVisibility(View.VISIBLE);
         Intent service = new Intent(this, CastService.class);
         service.putExtra(CastService.EXTRA_CODE, code);
         service.putExtra(CastService.EXTRA_RESULT_CODE, resultCode);
@@ -195,7 +256,7 @@ public class MainActivity extends Activity {
         shareButton.setEnabled(false);
         veilButton.setVisibility(View.VISIBLE);
         stopButton.setVisibility(View.VISIBLE);
-        setStatus("Connexion à la tablette (code " + code + ")…");
+        setStatus("Connexion à ta tablette…");
     }
 
     private void stopCast() {
@@ -233,6 +294,49 @@ public class MainActivity extends Activity {
         veilWakeLock = null;
     }
 
+    private void openAccessibilitySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            setStatus("Dans les réglages : cherche « Cast Écran » "
+                    + "(souvent « Applications installées »), ouvre-le et active l'interrupteur. "
+                    + "Puis reviens ici.");
+        } catch (Exception e) {
+            setStatus("Impossible d'ouvrir les réglages d'accessibilité. "
+                    + "Va dans Réglages > Accessibilité > Applications installées > Cast Écran.");
+        }
+    }
+
+    /** État réel du service d'accessibilité, lu dans les réglages Android. */
+    private boolean isControlEnabled() {
+        if (ControlService.isEnabled()) return true;
+        try {
+            String enabled = Settings.Secure.getString(
+                    getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            return enabled != null && enabled.contains(getPackageName());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void refreshControlStatus() {
+        boolean enabled = isControlEnabled();
+        controlStatusView.setText(enabled
+                ? "🟢 Contrôle depuis la tablette : activé."
+                : "⚪ Contrôle depuis la tablette : pas encore activé.");
+        controlButton.setText(enabled
+                ? "Contrôle activé (ouvrir les réglages)"
+                : "Activer le contrôle depuis la tablette");
+    }
+
+    private void forgetPairing() {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .remove(PREF_CODE).apply();
+        codeInput.setText("");
+        forgetButton.setVisibility(View.GONE);
+        setStatus("Appairage oublié. Pour reconnecter, tape le nouveau code "
+                + "affiché sur la tablette (bouton « Changer d'appareil » là-bas).");
+    }
+
     private void setStatus(String text) {
         runOnUiThread(() -> statusView.setText(text));
     }
@@ -240,6 +344,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        refreshControlStatus();
         CastService.setStatusListener(text -> {
             setStatus(text);
             if (text.startsWith("En direct")) {
