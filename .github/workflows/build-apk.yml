@@ -31,6 +31,18 @@ jobs:
         with:
           gradle-version: "8.7"
 
+      # Mise à jour intégrée : versionCode croissant à chaque build
+      # (secondes epoch, toujours plus grand que le précédent) et
+      # versionName lisible. Les mêmes valeurs partent dans les notes
+      # de la release, que l'APK installé lit pour se comparer.
+      - name: Numéro de version automatique
+        run: |
+          VERSION_CODE=$(date +%s)
+          echo "CAST_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "CAST_VERSION_NAME=1.0.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+          echo "CAST_BUILD_TIME_MS=$((VERSION_CODE * 1000))" >> "$GITHUB_ENV"
+          echo "versionCode $VERSION_CODE, versionName 1.0.$GITHUB_RUN_NUMBER"
+
       - name: Compiler l'APK debug
         working-directory: android
         run: gradle assembleDebug --stacktrace
@@ -45,4 +57,7 @@ jobs:
           gh release delete apk-latest --yes --cleanup-tag || true
           gh release create apk-latest cast-ecran.apk \
             --title "Cast Écran APK (dernier build)" \
-            --notes "APK Android émetteur de Cast Écran, reconstruit automatiquement à chaque push sur main. Télécharge cast-ecran.apk sur le téléphone, autorise l'installation depuis ton navigateur, puis installe. La tablette reste sur le site récepteur."
+            --notes "APK Android émetteur de Cast Écran, reconstruit automatiquement à chaque push sur main. Télécharge cast-ecran.apk sur le téléphone, autorise l'installation depuis ton navigateur, puis installe. La tablette reste sur le site récepteur. Les versions suivantes se proposeront toutes seules dans l'app (bouton Mettre à jour), Android demandera toujours de confirmer l'installation.
+
+          cast-version-code: $CAST_VERSION_CODE
+          cast-version-name: $CAST_VERSION_NAME"
