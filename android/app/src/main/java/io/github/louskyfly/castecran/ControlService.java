@@ -3,9 +3,17 @@ package io.github.louskyfly.castecran;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
 import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
+import android.widget.FrameLayout;
 
 import org.json.JSONObject;
 
@@ -25,6 +33,24 @@ public class ControlService extends AccessibilityService {
 
     private static volatile ControlService instance;
 
+    /** Sortie de l'écran noir total par double toucher sur le téléphone. */
+    public interface BlackExitListener {
+        void onBlackExitRequested();
+    }
+
+    private static volatile BlackExitListener blackExitListener;
+
+    public static void setBlackExitListener(BlackExitListener listener) {
+        blackExitListener = listener;
+    }
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private View blackOverlay;
+    private WindowManager.LayoutParams blackParams;
+    private boolean blackOverlayOn = false;
+    private long lastBlackTapAt = 0;
+    private int gestureGeneration = 0;
+
     public static boolean isEnabled() {
         return instance != null;
     }
@@ -41,12 +67,14 @@ public class ControlService extends AccessibilityService {
 
     @Override
     public boolean onUnbind(android.content.Intent intent) {
+        setBlackOverlay(false);
         if (instance == this) instance = null;
         return super.onUnbind(intent);
     }
 
     @Override
     public void onDestroy() {
+        setBlackOverlay(false);
         if (instance == this) instance = null;
         super.onDestroy();
     }
@@ -58,6 +86,95 @@ public class ControlService extends AccessibilityService {
 
     @Override
     public void onInterrupt() {
+    }
+
+    /**
+     * Écran noir total, meilleure voie sans root : un voile d'accessibilité
+     * transparent plein écran. Transparent, donc la capture MediaProjection
+     * continue de voir l'appli dessous et la tablette garde l'image.
+     * Mais sa fenêtre impose screenBrightness = minimum absolu au panneau
+     * physique, et elle consomme toutes les touches du téléphone.
+     * Pendant un geste venu de la tablette, elle devient non tactile le
+     * temps du geste, puis rebloque. Double toucher téléphone = sortie.
+     * Un vrai écran éteint reste impossible : Android coupe la capture.
+     */
+    public void setBlackOverlay(boolean on) {
+        mainHandler.post(() -> {
+            if (on == blackOverlayOn && (blackOverlay != null) == on) return;
+            WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+            if (wm == null) return;
+            if (on) {
+                if (blackOverlay != null) { blackOverlayOn = true; return; }
+                FrameLayout view = new FrameLayout(this);
+                view.setBackgroundColor(0x00000000);
+                view.setOnTouchListener((v, event) -> {
+                    if (event.getAction() == MotionEvent.ACTION_DOWN) {
+                        long now = SystemClock.uptimeMillis();
+                        if (now - lastBlackTapAt < 380) {
+                            lastBlackTapAt = 0;
+                            BlackExitListener listener = blackExitListener;
+                            if (listener != null) listener.onBlackExitRequested();
+                        } else {
+                            lastBlackTapAt = now;
+                        }
+                    }
+                    return true; // touches du téléphone ignorées
+                });
+                WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                                | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                                | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                        PixelFormat.TRANSLUCENT);
+                params.gravity = Gravity.TOP | Gravity.START;
+                params.screenBrightness = 0f; // minimum absolu du panneau
+                params.buttonBrightness = 0f;
+                try {
+                    wm.addView(view, params);
+                    blackOverlay = view;
+                    blackParams = params;
+                    blackOverlayOn = true;
+                } catch (Exception e) {
+                    blackOverlay = null;
+                    blackParams = null;
+                    blackOverlayOn = false;
+                }
+            } else {
+                blackOverlayOn = false;
+                if (blackOverlay != null) {
+                    try { wm.removeView(blackOverlay); } catch (Exception ignored) {}
+                    blackOverlay = null;
+                    blackParams = null;
+                }
+            }
+        });
+    }
+
+    public boolean isBlackOverlayOn() {
+        return blackOverlayOn;
+    }
+
+    /** Laisse passer un geste de la tablette, puis rebloque les touches. */
+    private void letRemoteGestureThrough(long durationMs) {
+        if (!blackOverlayOn || blackOverlay == null || blackParams == null) return;
+        final int generation = ++gestureGeneration;
+        mainHandler.post(() -> {
+            if (blackOverlay == null || blackParams == null) return;
+            WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+            if (wm == null) return;
+            blackParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            try { wm.updateViewLayout(blackOverlay, blackParams); } catch (Exception ignored) {}
+            mainHandler.postDelayed(() -> {
+                if (generation != gestureGeneration) return;
+                if (!blackOverlayOn || blackOverlay == null || blackParams == null) return;
+                blackParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                try { wm.updateViewLayout(blackOverlay, blackParams); } catch (Exception ignored) {}
+            }, durationMs + 140);
+        });
     }
 
     /**
@@ -119,6 +236,8 @@ public class ControlService extends AccessibilityService {
         GestureDescription gesture = new GestureDescription.Builder()
                 .addStroke(new GestureDescription.StrokeDescription(path, 0, durationMs))
                 .build();
+        // Écran noir total : le voile laisse passer ce geste, puis rebloque.
+        letRemoteGestureThrough(durationMs);
         // Exécution immédiate, sans regroupement ni file d'attente maison.
         dispatchGesture(gesture, null, null);
     }

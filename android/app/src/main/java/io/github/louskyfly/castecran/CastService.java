@@ -10,8 +10,12 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.media.projection.MediaProjection;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.view.WindowManager;
 
@@ -40,10 +44,13 @@ import org.webrtc.ScreenCapturerAndroid;
 import org.webrtc.SdpObserver;
 import org.webrtc.SessionDescription;
 import org.webrtc.SurfaceTextureHelper;
+import org.webrtc.VideoCapturer;
+import org.webrtc.VideoFrame;
 import org.webrtc.VideoSource;
 import org.webrtc.VideoTrack;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -60,6 +67,15 @@ public class CastService extends Service {
     public static final String EXTRA_CODE = "code";
     public static final String EXTRA_RESULT_CODE = "resultCode";
     public static final String EXTRA_DATA = "data";
+    public static final String ACTION_STOP = "io.github.louskyfly.castecran.STOP";
+    public static final String ACTION_BLACK_ON = "io.github.louskyfly.castecran.BLACK_ON";
+    public static final String ACTION_BLACK_OFF = "io.github.louskyfly.castecran.BLACK_OFF";
+
+    private static volatile boolean running = false;
+    private static volatile boolean blackTotal = false;
+
+    public static boolean isRunning() { return running; }
+    public static boolean isBlackTotal() { return blackTotal; }
 
     // Deux brokers en parallèle (EMQX 8084 + Eclipse 443 pour les pare-feux
     // d'école) : on publie sur les deux, on dédoublonne par id à la réception.
@@ -92,12 +108,38 @@ public class CastService extends Service {
     private PeerConnection peerConnection;
     private final List<MqttAsyncClient> mqttClients = new ArrayList<>();
     private final java.util.Set<String> seenMsgIds = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
-    private boolean offerSent = false;
+    private VideoTrack videoTrack;
+    private volatile int peerGeneration = 0;
+    private String lastHelloSession = null;
+    private long lastOfferAt = 0;
     private PowerManager.WakeLock wakeLock;
     private boolean started = false;
     private static boolean factoryInitialized = false;
     private boolean remoteSet = false;
     private final List<IceCandidate> pendingCandidates = new ArrayList<>();
+    private RtpSender videoSender;
+    // Batterie : images comptées, mode éco si l'écran ne bouge plus.
+    private final ArrayDeque<Long> recentFrameTimes = new ArrayDeque<>();
+    private volatile long lastFrameAt = 0;
+    private volatile long lastControlAt = 0;
+    private volatile long lastForwardedAt = 0;
+    private volatile boolean idleMode = false;
+    private volatile boolean forceNextFrame = true;
+    private final Handler batteryHandler = new Handler(Looper.getMainLooper());
+    private final Runnable batteryCheck = new Runnable() {
+        @Override public void run() {
+            if (!running) return;
+            long now = SystemClock.uptimeMillis();
+            if (!idleMode && lastFrameAt > 0
+                    && now - lastFrameAt > 3500 && now - lastControlAt > 3500) {
+                setIdleMode(true);
+            }
+            batteryHandler.postDelayed(this, 1000);
+        }
+    };
+    // Luminosité système de secours (si pas d'accessibilité).
+    private int savedBrightness = -1;
+    private int savedBrightnessMode = -1;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -109,8 +151,18 @@ public class CastService extends Service {
         // Android 14+ : le service au premier plan de type mediaProjection
         // doit démarrer AVANT de créer la MediaProjection.
         startForegroundWithNotification();
+        String action = intent != null ? intent.getAction() : null;
+        if (ACTION_STOP.equals(action)) {
+            running = false;
+            report("Cast arrêté.");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_BLACK_ON.equals(action)) { setBlackTotal(true); return START_NOT_STICKY; }
+        if (ACTION_BLACK_OFF.equals(action)) { setBlackTotal(false); return START_NOT_STICKY; }
         if (started) return START_NOT_STICKY;
         started = true;
+        running = true;
 
         code = intent != null ? intent.getStringExtra(EXTRA_CODE) : null;
         int resultCode = intent != null ? intent.getIntExtra(EXTRA_RESULT_CODE, 0) : 0;
@@ -154,12 +206,25 @@ public class CastService extends Service {
         Notification.Builder builder = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
+        Intent stopIntent = new Intent(this, CastService.class).setAction(ACTION_STOP);
+        PendingIntent stopPending = PendingIntent.getService(
+                this, 1, stopIntent, PendingIntent.FLAG_IMMUTABLE);
+        Intent blackIntent = new Intent(this, CastService.class)
+                .setAction(blackTotal ? ACTION_BLACK_OFF : ACTION_BLACK_ON);
+        PendingIntent blackPending = PendingIntent.getService(
+                this, 2, blackIntent, PendingIntent.FLAG_IMMUTABLE
+                        | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification notification = builder
                 .setContentTitle("Cast Écran en cours")
-                .setContentText("Ton écran est envoyé vers la tablette.")
+                .setContentText(blackTotal
+                        ? "Écran noir total : luminosité au minimum, contrôle depuis la tablette."
+                        : "Ton écran est envoyé vers la tablette.")
                 .setSmallIcon(android.R.drawable.ic_menu_share)
                 .setContentIntent(pending)
                 .setOngoing(true)
+                .addAction(android.R.drawable.ic_media_pause, "Arrêter", stopPending)
+                .addAction(android.R.drawable.ic_lock_idle_low_battery,
+                        blackTotal ? "Sortir du noir" : "Écran noir total", blackPending)
                 .build();
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIFICATION_ID, notification,
@@ -197,7 +262,7 @@ public class CastService extends Service {
         });
         surfaceHelper = SurfaceTextureHelper.create(
                 "CaptureThread", eglBase.getEglBaseContext());
-        capturer.initialize(surfaceHelper, this, videoSource.getCapturerObserver());
+        capturer.initialize(surfaceHelper, this, new BatteryFrameGate(videoSource.getCapturerObserver()));
 
         DisplayMetrics metrics = new DisplayMetrics();
         WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
@@ -219,8 +284,23 @@ public class CastService extends Service {
         height -= height % 2;
         capturer.startCapture(width, height, 30);
 
-        VideoTrack videoTrack = factory.createVideoTrack("screen", videoSource);
+        videoTrack = factory.createVideoTrack("screen", videoSource);
+        peerGeneration = 1;
+        createPeerConnection();
+        lastFrameAt = SystemClock.uptimeMillis();
+        batteryHandler.removeCallbacks(batteryCheck);
+        batteryHandler.postDelayed(batteryCheck, 1000);
+        ControlService.setBlackExitListener(() -> setBlackTotal(false));
+    }
 
+    /**
+     * (Re)crée une PeerConnection fraîche sur la même capture.
+     * Reconnexion de fond : à chaque retour de la tablette, l'ancienne
+     * connexion est fermée et une offre neuve part. Réutiliser l'ancienne
+     * PeerConnection après fermeture/réouverture de la page tablette
+     * laissait les deux côtés bloqués sur un état mort.
+     */
+    private synchronized void createPeerConnection() {
         List<PeerConnection.IceServer> iceServers = new ArrayList<>();
         iceServers.add(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302")
                 .createIceServer());
@@ -252,6 +332,7 @@ public class CastService extends Service {
         config.bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE;
         config.rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE;
 
+        final int generation = peerGeneration;
         peerConnection = factory.createPeerConnection(config, new PeerConnection.Observer() {
             @Override public void onSignalingChange(PeerConnection.SignalingState state) {}
             @Override public void onIceConnectionReceivingChange(boolean receiving) {}
@@ -265,21 +346,24 @@ public class CastService extends Service {
 
             @Override
             public void onIceConnectionChange(PeerConnection.IceConnectionState state) {
+                if (generation != peerGeneration) return; // ancienne connexion fermée
                 if (state == PeerConnection.IceConnectionState.CONNECTED
                         || state == PeerConnection.IceConnectionState.COMPLETED) {
                     report("En direct sur la tablette. Tu peux passer en écran noir.");
                 } else if (state == PeerConnection.IceConnectionState.DISCONNECTED
                         || state == PeerConnection.IceConnectionState.FAILED) {
-                    report("Lien coupé avec la tablette. Vérifie la connexion internet "
-                            + "des deux appareils, puis relance.");
+                    report("Lien coupé avec la tablette. Recherche de la tablette, "
+                            + "reconnexion automatique dès qu'elle revient.");
                 }
             }
 
             @Override
             public void onIceCandidate(IceCandidate candidate) {
+                if (generation != peerGeneration) return;
                 try {
                     JSONObject msg = new JSONObject();
                     msg.put("type", "ice");
+                    msg.put("gen", generation);
                     msg.put("candidate", candidate.sdp);
                     msg.put("sdpMid", candidate.sdpMid);
                     msg.put("sdpMLineIndex", candidate.sdpMLineIndex);
@@ -290,31 +374,121 @@ public class CastService extends Service {
         });
         List<String> streamIds = new ArrayList<>();
         streamIds.add("cast-stream");
-        RtpSender sender = peerConnection.addTrack(videoTrack, streamIds);
-        applyLowLatencyParams(sender);
+        videoSender = peerConnection.addTrack(videoTrack, streamIds);
+        applySenderParams(idleMode);
+    }
+
+    /** Offre fraîche à chaque demande de la tablette, anti-rafale 1,5 s. */
+    private synchronized void rebuildAndOffer(String session) {
+        long now = SystemClock.uptimeMillis();
+        boolean sameSession = session != null && session.equals(lastHelloSession);
+        if (sameSession && now - lastOfferAt < 1500) return;
+        if (session != null) lastHelloSession = session;
+        lastOfferAt = now;
+        peerGeneration++;
+        remoteSet = false;
+        synchronized (pendingCandidates) { pendingCandidates.clear(); }
+        if (peerConnection != null) {
+            try { peerConnection.close(); } catch (Exception ignored) {}
+            peerConnection = null;
+        }
+        createPeerConnection();
+        createOffer(peerGeneration, session);
     }
 
     /**
-     * Encodage fluide d'abord : 30 i/s stables, débit initial bas avec
-     * montée prudente (plafond 2,5 Mbit/s, départ signalé dans le SDP),
-     * et en cas de réseau faible on baisse la résolution avant de créer
-     * du retard (MAINTAIN_FRAMERATE), jamais l'inverse. Encodeur
-     * matériel H.264 profil de base, aucune file d'images en attente :
-     * une image en retard est jetée, pas affichée en retard.
+     * Encodage fluide d'abord, batterie ensuite.
+     * Actif : 30 i/s, plafond 2,5 Mbit/s, départ bas signalé dans le SDP.
+     * Éco (écran immobile) : 5 i/s max, plafond 350 kbit/s, et le filtre
+     * d'images ci-dessous ne laisse passer qu'environ 2 images/s.
+     * Reprise immédiate dès que les images repartent ou qu'une commande
+     * tactile arrive. Résolution inchangée : pas de renégociation, pas
+     * de saccade au réveil.
      */
-    private void applyLowLatencyParams(RtpSender sender) {
+    private void applySenderParams(boolean idle) {
+        if (videoSender == null) return;
         try {
-            RtpParameters params = sender.getParameters();
+            RtpParameters params = videoSender.getParameters();
             params.degradationPreference =
                     RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE;
             for (RtpParameters.Encoding encoding : params.encodings) {
-                encoding.maxFramerate = 30;
-                encoding.minBitrateBps = 150_000;
-                encoding.maxBitrateBps = 2_500_000;
+                encoding.maxFramerate = idle ? 5 : 30;
+                encoding.minBitrateBps = idle ? 30_000 : 50_000;
+                encoding.maxBitrateBps = idle ? 350_000 : 2_500_000;
                 encoding.scaleResolutionDownBy = 1.0;
             }
-            sender.setParameters(params);
+            videoSender.setParameters(params);
         } catch (Exception ignored) {
+        }
+    }
+
+    private void setIdleMode(boolean idle) {
+        if (idleMode == idle) return;
+        idleMode = idle;
+        if (!idle) forceNextFrame = true;
+        applySenderParams(idle);
+    }
+
+    /** Une commande tactile réveille l'image avant même le geste. */
+    private void wakeFromIdle() {
+        lastControlAt = SystemClock.uptimeMillis();
+        if (idleMode) setIdleMode(false);
+        forceNextFrame = true;
+    }
+
+    /**
+     * Filtre batterie entre la capture et l'encodeur. La capture
+     * MediaProjection ne produit des images que quand l'écran change ;
+     * si malgré tout des images identiques défilent, le mode éco n'en
+     * laisse passer qu'environ 2 par seconde au lieu d'encoder pour rien.
+     * On ne libère pas l'image jetée : c'est le capturer qui la libère
+     * après notre retour, comme pour les images transmises.
+     */
+    private class BatteryFrameGate implements VideoCapturer.CapturerObserver {
+        private final VideoCapturer.CapturerObserver delegate;
+
+        BatteryFrameGate(VideoCapturer.CapturerObserver delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override public void onCapturerStarted(boolean success) {
+            delegate.onCapturerStarted(success);
+        }
+
+        @Override public void onCapturerStopped() {
+            delegate.onCapturerStopped();
+        }
+
+        @Override public void onByteBufferFrameCaptured(
+                byte[] data, int width, int height, int rotation, long timestamp) {
+            delegate.onByteBufferFrameCaptured(data, width, height, rotation, timestamp);
+        }
+
+        @Override public void onTextureFrameCaptured(
+                int width, int height, int oesTextureId, float[] transformMatrix,
+                int rotation, long timestamp) {
+            delegate.onTextureFrameCaptured(
+                    width, height, oesTextureId, transformMatrix, rotation, timestamp);
+        }
+
+        @Override public void onFrameCaptured(VideoFrame frame) {
+            long now = SystemClock.uptimeMillis();
+            lastFrameAt = now;
+            synchronized (recentFrameTimes) {
+                recentFrameTimes.addLast(now);
+                while (!recentFrameTimes.isEmpty()
+                        && now - recentFrameTimes.peekFirst() > 1000) {
+                    recentFrameTimes.removeFirst();
+                }
+                // L'écran repart (vidéo, défilement) : sortie d'éco immédiate.
+                if (idleMode && recentFrameTimes.size() >= 8) setIdleMode(false);
+            }
+            if (idleMode && !forceNextFrame && now - lastForwardedAt < 500) {
+                return; // image jetée : rien à encoder, rien à envoyer
+            }
+            forceNextFrame = false;
+            lastForwardedAt = now;
+            delegate.onFrameCaptured(frame);
         }
     }
 
@@ -384,6 +558,99 @@ public class CastService extends Service {
         return 5; // rtx, red, ulpfec... restent après les codecs vidéo
     }
 
+    /**
+     * Écran noir total. Vrai écran éteint impossible sans root : Android
+     * coupe la capture MediaProjection quand le panneau s'éteint ou que
+     * le téléphone se verrouille. Meilleure voie légale, par ordre :
+     * 1. voile d'accessibilité transparent (ControlService) : luminosité
+     *    physique au minimum absolu, touches du téléphone bloquées,
+     *    image et contrôle tablette inchangés, double toucher = sortie ;
+     * 2. sinon luminosité système au minimum si Lou a autorisé
+     *    « modifier les réglages système » (restaurée à la sortie).
+     * Le capteur de proximité n'est pas utilisé : faux positifs en main,
+     * et il n'éteint pas le panneau non plus.
+     */
+    public void setBlackTotal(boolean on) {
+        if (on == blackTotal && on) { publishVeilStatus(false); return; }
+        if (on) {
+            ControlService control = ControlService.getInstance();
+            if (control != null) {
+                control.setBlackOverlay(true);
+                blackTotal = true;
+                wakeFromIdle();
+                report("Écran noir total activé. Double touche l'écran du téléphone "
+                        + "ou ressors depuis la tablette.");
+            } else if (dimSystemBrightness()) {
+                blackTotal = true;
+                wakeFromIdle();
+                report("Écran noir total activé (luminosité minimum). "
+                        + "Ressors depuis la tablette ou l'app.");
+            } else {
+                blackTotal = false;
+                report("Écran noir total impossible : active le contrôle dans l'app, "
+                        + "ou autorise la luminosité minimum.");
+                publishVeilStatus(true);
+                return;
+            }
+        } else {
+            ControlService control = ControlService.getInstance();
+            if (control != null) control.setBlackOverlay(false);
+            restoreSystemBrightness();
+            blackTotal = false;
+            wakeFromIdle();
+            report("Écran noir total désactivé.");
+        }
+        startForegroundWithNotification();
+        publishVeilStatus(false);
+    }
+
+    private boolean dimSystemBrightness() {
+        try {
+            if (!Settings.System.canWrite(this)) return false;
+            if (savedBrightness < 0) {
+                savedBrightness = Settings.System.getInt(
+                        getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128);
+                savedBrightnessMode = Settings.System.getInt(
+                        getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE,
+                        Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC);
+            }
+            Settings.System.putInt(getContentResolver(),
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
+            Settings.System.putInt(getContentResolver(),
+                    Settings.System.SCREEN_BRIGHTNESS, 0);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void restoreSystemBrightness() {
+        if (savedBrightness < 0) return;
+        try {
+            if (Settings.System.canWrite(this)) {
+                Settings.System.putInt(getContentResolver(),
+                        Settings.System.SCREEN_BRIGHTNESS, savedBrightness);
+                Settings.System.putInt(getContentResolver(),
+                        Settings.System.SCREEN_BRIGHTNESS_MODE, savedBrightnessMode);
+            }
+        } catch (Exception ignored) {
+        }
+        savedBrightness = -1;
+        savedBrightnessMode = -1;
+    }
+
+    private void publishVeilStatus(boolean error) {
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", "veil-status");
+            msg.put("on", blackTotal);
+            if (error) msg.put("error", true);
+            publish(msg);
+        } catch (Exception ignored) {
+        }
+    }
+
     /** Dit à la tablette si le contrôle tactile est activé ici. */
     private void publishControlStatus() {
         try {
@@ -391,6 +658,7 @@ public class CastService extends Service {
             msg.put("type", "control-status");
             msg.put("enabled", ControlService.isEnabled());
             publish(msg);
+            publishVeilStatus(false);
         } catch (Exception ignored) {
         }
     }
@@ -420,14 +688,14 @@ public class CastService extends Service {
                 MqttConnectOptions options = new MqttConnectOptions();
                 options.setCleanSession(true);
                 options.setConnectionTimeout(12);
-                options.setKeepAliveInterval(30);
+                options.setKeepAliveInterval(60);
                 options.setAutomaticReconnect(true);
                 client.connect(options, null, new IMqttActionListener() {
                     @Override
                     public void onSuccess(IMqttToken token) {
                         try { client.subscribe(topicToPhone, 0); } catch (Exception ignored) {}
                         publishControlStatus();
-                        if (!offerSent) { offerSent = true; createOffer(); }
+                        if (lastOfferAt == 0) rebuildAndOffer(null);
                     }
                     @Override
                     public void onFailure(IMqttToken token, Throwable e) {
@@ -444,22 +712,27 @@ public class CastService extends Service {
         }
     }
 
-    private void createOffer() {
+    private void createOffer(final int generation, final String session) {
         MediaConstraints constraints = new MediaConstraints();
         constraints.mandatory.add(
                 new MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"));
         constraints.mandatory.add(
                 new MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"));
-        peerConnection.createOffer(new SdpObserver() {
+        final PeerConnection pcAtOffer = peerConnection;
+        if (pcAtOffer == null) return;
+        pcAtOffer.createOffer(new SdpObserver() {
             @Override
             public void onCreateSuccess(SessionDescription sdp) {
-                peerConnection.setLocalDescription(new SimpleSdpObserver(), sdp);
+                if (generation != peerGeneration) return;
+                pcAtOffer.setLocalDescription(new SimpleSdpObserver(), sdp);
                 try {
                     JSONObject msg = new JSONObject();
                     msg.put("type", "offer");
+                    msg.put("gen", generation);
+                    if (session != null) msg.put("session", session);
                     msg.put("sdp", preferH264(sdp.description));
                     publish(msg);
-                    report("Connexion à ta tablette…");
+                    report("Tablette trouvée, connexion en cours…");
                 } catch (Exception e) {
                     report("Erreur pendant l'envoi de l'offre de connexion.");
                 }
@@ -485,18 +758,27 @@ public class CastService extends Service {
                 if (seenMsgIds.size() > 500) seenMsgIds.clear();
             }
             String type = msg.optString("type");
+            int msgGen = msg.optInt("gen", -1);
+            if (("answer".equals(type) || "ice".equals(type))
+                    && msgGen >= 0 && msgGen != peerGeneration) {
+                return; // reste d'une ancienne connexion, ignoré
+            }
             if ("answer".equals(type)) {
+                final PeerConnection pcAtAnswer = peerConnection;
+                final int answerGen = peerGeneration;
+                if (pcAtAnswer == null) return;
                 SessionDescription answer = new SessionDescription(
                         SessionDescription.Type.ANSWER, msg.getString("sdp"));
-                peerConnection.setRemoteDescription(new SdpObserver() {
+                pcAtAnswer.setRemoteDescription(new SdpObserver() {
                     @Override public void onCreateSuccess(SessionDescription sdp) {}
                     @Override public void onCreateFailure(String error) {}
                     @Override
                     public void onSetSuccess() {
+                        if (answerGen != peerGeneration) return;
                         remoteSet = true;
                         synchronized (pendingCandidates) {
                             for (IceCandidate c : pendingCandidates) {
-                                peerConnection.addIceCandidate(c);
+                                pcAtAnswer.addIceCandidate(c);
                             }
                             pendingCandidates.clear();
                         }
@@ -520,9 +802,19 @@ public class CastService extends Service {
                 }
             } else if ("bye".equals(type)) {
                 report("La tablette a fermé la réception.");
+            } else if ("stop".equals(type)) {
+                // Bouton Éteindre de la tablette : arrêt propre des deux côtés.
+                running = false;
+                report("Cast arrêté depuis la tablette.");
+                stopSelf();
+            } else if ("veil".equals(type)) {
+                setBlackTotal(msg.optBoolean("on", false));
             } else if ("hello".equals(type)) {
+                // La tablette arrive ou revient : offre fraîche, toujours.
                 publishControlStatus();
+                rebuildAndOffer(msg.optString("session", null));
             } else if ("control".equals(type)) {
+                wakeFromIdle();
                 // Commande tactile de la tablette : exécution immédiate,
                 // sans regroupement, pour un contrôle réactif.
                 ControlService control = ControlService.getInstance();
@@ -561,6 +853,15 @@ public class CastService extends Service {
 
     @Override
     public void onDestroy() {
+        running = false;
+        peerGeneration++;
+        batteryHandler.removeCallbacks(batteryCheck);
+        ControlService.setBlackExitListener(null);
+        ControlService control = ControlService.getInstance();
+        if (control != null) control.setBlackOverlay(false);
+        restoreSystemBrightness();
+        blackTotal = false;
+        idleMode = false;
         try {
             JSONObject bye = new JSONObject();
             bye.put("type", "bye");

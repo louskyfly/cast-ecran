@@ -7,6 +7,7 @@ import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.content.SharedPreferences;
+import android.net.Uri;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputFilter;
@@ -108,9 +109,9 @@ public class MainActivity extends Activity {
         shareButton.setOnClickListener(v -> askCapture());
         root.addView(shareButton);
 
-        veilButton = makeButton("🌑 Écran noir", false);
+        veilButton = makeButton("🌑 Écran noir total", false);
         veilButton.setVisibility(View.GONE);
-        veilButton.setOnClickListener(v -> showVeil());
+        veilButton.setOnClickListener(v -> toggleBlackTotal());
         root.addView(veilButton, topMargin());
 
         stopButton = makeButton("Arrêter le partage", false);
@@ -155,10 +156,11 @@ public class MainActivity extends Activity {
         root.addView(security, topMargin());
 
         TextView note = new TextView(this);
-        note.setText("Écran noir : le téléphone reste allumé mais n'affiche rien, "
-                + "comme éteint, et le cast continue. Touche l'écran pour ressortir. "
-                + "Un vrai écran éteint pendant le cast est impossible, même en app native "
-                + "sans root : Android coupe la capture quand l'écran s'éteint.");
+        note.setText("Écran noir total : luminosité physique au minimum, touches de ce "
+                + "téléphone bloquées, et la tablette continue de voir et contrôler. "
+                + "Double touche l'écran pour ressortir, ou ressors depuis la tablette. "
+                + "Un vrai écran éteint pendant le cast est impossible sans root : "
+                + "Android coupe la capture quand l'écran s'éteint.");
         note.setTextColor(0xFF8A8A8A);
         note.setTextSize(14);
         LinearLayout.LayoutParams noteLp = topMargin();
@@ -176,7 +178,7 @@ public class MainActivity extends Activity {
         veil.setBackgroundColor(0xFF000000);
         veil.setVisibility(View.GONE);
         TextView veilHint = new TextView(this);
-        veilHint.setText("Cast en cours\ntoucher pour ressortir");
+        veilHint.setText("Écran noir total\ndouble toucher pour ressortir");
         veilHint.setTextColor(0xFF1C1C1C);
         veilHint.setGravity(Gravity.CENTER);
         FrameLayout.LayoutParams hintLp = new FrameLayout.LayoutParams(
@@ -263,10 +265,48 @@ public class MainActivity extends Activity {
         stopService(new Intent(this, CastService.class));
         casting = false;
         hideVeil();
+        veilButton.setText("🌑 Écran noir total");
         shareButton.setEnabled(true);
         veilButton.setVisibility(View.GONE);
         stopButton.setVisibility(View.GONE);
         setStatus("Partage arrêté. Tu peux relancer quand tu veux.");
+    }
+
+    /**
+     * Écran noir total via le service : voile d'accessibilité transparent
+     * (luminosité minimum + touches bloquées) si le contrôle est activé,
+     * sinon luminosité système si Lou l'a autorisée. Sans ni l'un ni
+     * l'autre, on ouvre l'autorisation « modifier les réglages système ».
+     */
+    private void toggleBlackTotal() {
+        if (!casting) return;
+        boolean target = !CastService.isBlackTotal();
+        if (target && !isControlEnabled() && !Settings.System.canWrite(this)) {
+            try {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(intent);
+                setStatus("Autorise « Modifier les réglages système » pour Cast Écran, "
+                        + "puis reviens et retouche « Écran noir total ». "
+                        + "Ou active le contrôle ci-dessous, c'est encore mieux.");
+            } catch (Exception e) {
+                setStatus("Active le contrôle ci-dessous pour l'écran noir total.");
+            }
+            return;
+        }
+        Intent service = new Intent(this, CastService.class)
+                .setAction(target ? CastService.ACTION_BLACK_ON : CastService.ACTION_BLACK_OFF);
+        startService(service);
+    }
+
+    private void syncCastUi() {
+        casting = CastService.isRunning();
+        shareButton.setEnabled(!casting);
+        veilButton.setVisibility(casting ? View.VISIBLE : View.GONE);
+        stopButton.setVisibility(casting ? View.VISIBLE : View.GONE);
+        veilButton.setText(CastService.isBlackTotal()
+                ? "☀️ Sortir de l'écran noir total" : "🌑 Écran noir total");
+        if (!casting) hideVeil();
     }
 
     private void showVeil() {
@@ -345,16 +385,10 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refreshControlStatus();
+        syncCastUi();
         CastService.setStatusListener(text -> {
             setStatus(text);
-            if (text.startsWith("En direct")) {
-                runOnUiThread(() -> {
-                    casting = true;
-                    shareButton.setEnabled(false);
-                    veilButton.setVisibility(View.VISIBLE);
-                    stopButton.setVisibility(View.VISIBLE);
-                });
-            }
+            runOnUiThread(this::syncCastUi);
         });
     }
 
