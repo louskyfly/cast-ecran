@@ -10,7 +10,7 @@ L'écran du téléphone sur la tablette, en direct, contrôlable au toucher, san
 1. Sur la **tablette** : ouvrir https://louskyfly.github.io/cast-ecran/, choisir « Recevoir et contrôler sur la tablette ». Un code à 6 chiffres s'affiche, une seule fois.
 2. Sur le **téléphone** : installer l'APK (autoriser l'installation depuis le navigateur), l'ouvrir, taper le code, toucher « Partager mon écran », accepter la fenêtre Android.
 3. Dans l'APK, toucher **« Activer le contrôle depuis la tablette »** une fois : les réglages d'accessibilité Android s'ouvrent, chercher « Cast Écran » (souvent « Applications installées »), activer l'interrupteur, revenir dans l'APK. L'état activé / non activé est affiché dans l'APK et sur la tablette.
-4. L'écran du téléphone apparaît sur la tablette. **Premier toucher sur l'image = plein écran bord à bord.** Ensuite : toucher = tap sur le téléphone, glisser = swipe, appui long = appui long, barre discrète en bas pour retour / accueil / récentes / plein écran.
+4. L'écran du téléphone apparaît sur la tablette. **Premier toucher sur l'image = plein écran bord à bord.** Ensuite : toucher = tap sur le téléphone, glisser = swipe, appui long = appui long, barre verticale discrète sur le côté droit pour retour / accueil / récentes / plein écran.
 5. Les fois suivantes : ouvrir le site sur la tablette (connexion automatique, aucun code), ouvrir l'APK et toucher « Partager mon écran ». Android demande quand même d'accepter le partage d'écran à chaque session, c'est une règle du système, impossible à enlever. Le code, lui, n'est plus jamais à retaper.
 6. Pour changer de téléphone ou repartir de zéro : « Changer d'appareil » sur la tablette (nouveau code) et « Oublier l'appairage » dans l'APK.
 
@@ -31,12 +31,12 @@ Il est reconstruit automatiquement par GitHub Actions à chaque push sur `main` 
 
 Réglages basse latence appliqués des deux côtés :
 
-- **Capture 60 i/s**, résolution plafonnée à 1080 px de large : fluidité et réactivité privilégiées sur la netteté.
-- **Encodage matériel préféré**, codec **H.264 en premier** (offre SDP réordonnée côté téléphone, préférence de codecs côté tablette), VP8 en secours.
-- **Débit adapté** : 0,3 à 6 Mbit/s, départ prudent pour les réseaux d'école, 60 i/s visées, et si le Wi-Fi faiblit, WebRTC baisse la résolution en gardant la fluidité (`MAINTAIN_FRAMERATE`) au lieu de saccader.
+- **Capture 30 i/s stables**, résolution plafonnée à 720 px de large et 1280 px de haut : fluidité d'abord, netteté ensuite. Le test réel de Lou a montré que 1080 px / 60 i/s saturait : image lente et saccadée. Une image en retard est jetée plutôt qu'affichée en retard, aucune file d'attente.
+- **Encodage matériel H.264 profil de base** (le plus rapide, aucune image gardée en réserve), en premier des deux côtés (offre SDP réordonnée côté téléphone, préférence de codecs côté tablette), VP8 en secours.
+- **Débit prudent** : départ bas signalé à 1,2 Mbit/s dans le SDP, montée prudente, plafond 2,5 Mbit/s, 30 i/s visées. Si le réseau faiblit, WebRTC baisse la résolution avant de créer du retard (`MAINTAIN_FRAMERATE`) au lieu de saccader. Chemin direct préféré : le relais TURN ne sert que si aucun chemin direct ne passe.
 - **Aucun buffer côté tablette** : `playoutDelayHint = 0` et `jitterBufferTarget = 0`, les images sont affichées dès leur arrivée.
 - **Commandes tactiles immédiates** : chaque toucher part tout de suite par MQTT, sans regroupement ni attente.
-- **Délai estimé affiché** discrètement en haut à droite de l'image (« ≈ xx ms · yy i/s ») : moitié du temps aller-retour réseau + temps passé dans le buffer de réception. C'est une estimation, pas une mesure bout en bout exacte.
+- **Délai estimé affiché** discrètement en haut à droite de l'image (« ≈ xx ms · yy i/s · résolution » (i/s réelles mesurées sur les images décodées)) : moitié du temps aller-retour réseau + temps passé dans le buffer de réception. C'est une estimation, pas une mesure bout en bout exacte.
 
 La vérité : sur le même Wi-Fi, l'image doit paraître quasi instantanée, mais le vrai zéro n'existe pas. Capture, encodage, Wi-Fi, décodage et affichage prennent chacun quelques millisecondes : compter **quelques dizaines de millisecondes** au total dans de bonnes conditions, davantage si le Wi-Fi est chargé ou les appareils éloignés de la box.
 
@@ -52,12 +52,12 @@ Le contournement intégré à l'APK : le bouton **« Écran noir »** recouvre l
 
 ## Technique
 
-- **Émetteur Android natif** (`android/`, Java/Gradle) : `MediaProjection` via `createScreenCaptureIntent`, service au premier plan de type `mediaProjection` avec notification (démarré avant la projection, règle Android 14+), capture `ScreenCapturerAndroid` 60 i/s vers une piste vidéo WebRTC, 1080 px max, paramètres d'envoi basse latence (voir ci-dessus).
+- **Émetteur Android natif** (`android/`, Java/Gradle) : `MediaProjection` via `createScreenCaptureIntent`, service au premier plan de type `mediaProjection` avec notification (démarré avant la projection, règle Android 14+), capture `ScreenCapturerAndroid` 30 i/s vers une piste vidéo WebRTC, 720×1280 px max, paramètres d'envoi basse latence (voir ci-dessus).
 - **Contrôle** : `ControlService`, service d'accessibilité (`canPerformGestures=true`, config `res/xml/accessibility_service_config.xml`). Reçoit `{"type":"control","action":"tap"|"longpress"|"swipe"|"back"|"home"|"recents", ...}` en coordonnées normalisées 0-1, exécute via `dispatchGesture` et `performGlobalAction`. Le téléphone répond `control-status` pour dire à la tablette si le contrôle est activé.
 - **Appairage mémorisé** : code en `localStorage` côté tablette (avec drapeau « appairé » posé à la première connexion réussie, le code ne s'affiche alors plus), code en `SharedPreferences` côté APK, prérempli et reconnexion automatique. Réinitialisation : « Changer d'appareil » (tablette) / « Oublier l'appairage » (APK).
 - **Librairie WebRTC** : `io.getstream:stream-webrtc-android:1.3.10`, fork maintenu de libwebrtc avec le même package `org.webrtc.*`. L'ancien `org.webrtc:google-webrtc` est mort depuis 2020 et ne résout plus sur les dépôts Gradle.
 - **Signalisation et commandes** : MQTT public gratuit, deux brokers en parallèle des deux côtés, EMQX `wss://broker.emqx.io:8084/mqtt` et Eclipse `wss://mqtt.eclipseprojects.io:443/mqtt` (port 443, passe les pare-feux qui ne laissent que le web). Publication sur les deux, dédoublonnage par identifiant de message : peu importe quel broker passe sur chaque réseau, les appareils se retrouvent. Aucun compte, aucun coût. Topics `lou-cast-ecran/<code>/to-tablet` et `.../to-phone`, messages JSON offer/answer/ICE, `hello`, `control`, `control-status`. Côté site : MQTT.js via CDN. Côté APK : client Eclipse Paho. PeerJS a été écarté : parler son protocole depuis du natif est fragile et non documenté.
-- **Récepteur web** : `RTCPeerConnection` standard, STUN Google et Open Relay, relais TURN gratuit Open Relay (`openrelay.metered.ca`, ports 80 et 443, TCP et TLS, identifiants publics du projet) des deux côtés pour les réseaux différents, plein écran sur le conteneur vidéo (image + barre de contrôle), coordonnées tactiles corrigées des bandes noires (`object-fit: contain`).
+- **Récepteur web** : `RTCPeerConnection` standard, STUN Google et Open Relay, relais TURN gratuit Open Relay (`openrelay.metered.ca`, ports 80 et 443, TCP et TLS, identifiants publics du projet) des deux côtés pour les réseaux différents, plein écran sur le conteneur vidéo (image + barre de contrôle verticale à droite), avec replis webkit et plein cadre CSS si le navigateur refuse (Safari iPad), icônes iPad apple-touch-icon plein cadre et manifest PNG 192/512, coordonnées tactiles corrigées des bandes noires (`object-fit: contain`).
 - PWA installable côté tablette (manifest + service worker réseau d'abord). Chemins relatifs, compatible GitHub Pages sous `/cast-ecran/`.
 
 ## Limites connues

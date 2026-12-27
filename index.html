@@ -7,6 +7,15 @@
 <title>Cast Écran</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png" sizes="180x180">
+<link rel="apple-touch-icon" href="apple-touch-icon-167.png" sizes="167x167">
+<link rel="apple-touch-icon" href="apple-touch-icon-152.png" sizes="152x152">
+<link rel="apple-touch-icon" href="apple-touch-icon-120.png" sizes="120x120">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Cast Écran">
 <style>
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body { margin: 0; padding: 0; height: 100%; background: #050505; color: #f5f5f5;
@@ -52,19 +61,23 @@
   #codeBox .hint { color: #a8a8a8; font-size: 14px; line-height: 1.45; }
   #stage { position: relative; flex: 1; min-height: 220px; margin-top: 18px; background: #000;
     border: 1px solid #262626; border-radius: 18px; overflow: hidden; touch-action: none; }
-  #stage:fullscreen { border: 0; border-radius: 0; margin: 0; width: 100%; height: 100%; }
+  #stage:fullscreen, #stage:-webkit-full-screen { border: 0; border-radius: 0; margin: 0; width: 100%; height: 100%; }
+  /* Repli plein cadre si le navigateur refuse le vrai plein écran */
+  #stage.fake-fullscreen { position: fixed; inset: 0; z-index: 60; margin: 0;
+    border: 0; border-radius: 0; width: 100dvw; height: 100dvh; }
   #remote { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000;
     touch-action: none; user-select: none; -webkit-user-select: none; }
   #stageEmpty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
     color: #8a8a8a; text-align: center; padding: 24px; line-height: 1.5; pointer-events: none; }
-  /* Barre de contrôle discrète, par-dessus l'image */
-  #ctrlBar { position: absolute; left: 50%; transform: translateX(-50%);
-    bottom: calc(12px + env(safe-area-inset-bottom)); display: none; gap: 8px; z-index: 5;
-    background: rgba(10,10,10,.55); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  /* Barre de contrôle verticale, côté droit, par-dessus l'image */
+  #ctrlBar { position: absolute; right: calc(10px + env(safe-area-inset-right));
+    top: 50%; transform: translateY(-50%);
+    display: none; flex-direction: column; gap: 6px; z-index: 5;
+    background: rgba(10,10,10,.5); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
     border: 1px solid rgba(255,255,255,.16); border-radius: 999px; padding: 6px; }
   #ctrlBar.on { display: flex; }
   #ctrlBar button { background: transparent; color: #fff; border: 0; border-radius: 999px;
-    min-width: 52px; height: 44px; padding: 0 14px; font-size: 19px; line-height: 1; }
+    width: 54px; height: 54px; padding: 0; font-size: 21px; line-height: 1; }
   #ctrlBar button:active { background: rgba(255,255,255,.18); transform: none; }
   #ctrlHint { position: absolute; top: calc(12px + env(safe-area-inset-top)); left: 12px;
     z-index: 5; display: none; max-width: calc(100% - 140px);
@@ -203,6 +216,7 @@ let live = false;            // image du téléphone reçue
 let controlEnabled = null;   // null = inconnu, true/false = réponse du téléphone
 let latencyTimer = null;
 let lastJitter = null;       // dernier relevé jitterBufferDelay / emittedCount
+let lastFrames = null;       // dernier relevé framesDecoded + horodatage (i/s réelles)
 
 /* Appairage mémorisé : le code n'est tapé qu'une fois. */
 const LS_CODE = "cast-ecran-code";
@@ -322,7 +336,12 @@ async function handleSignal(msg) {
     remoteSet = false;
     pendingCandidates = [];
     pc = new RTCPeerConnection({
-      iceServers: ICE_SERVERS
+      iceServers: ICE_SERVERS,
+      // Chemin direct préféré : ICE classe naturellement direct avant
+      // relais TURN, le relais ne sert que si aucun direct ne passe.
+      iceTransportPolicy: "all",
+      bundlePolicy: "max-bundle",
+      rtcpMuxPolicy: "require"
     });
     pc.ontrack = ev => {
       $("remote").srcObject = ev.streams[0];
@@ -421,15 +440,20 @@ function preferLowLatencyCodecs() {
     if (!pc || !window.RTCRtpReceiver || !RTCRtpReceiver.getCapabilities) return;
     const caps = RTCRtpReceiver.getCapabilities("video");
     if (!caps || !caps.codecs) return;
-    const rank = mime => {
-      const m = (mime || "").toLowerCase();
-      if (m.includes("h264")) return 0;
-      if (m.includes("vp8")) return 1;
-      if (m.includes("vp9")) return 2;
-      if (m.includes("av1")) return 3;
-      return 4;
+    const rank = codec => {
+      const m = (codec.mimeType || "").toLowerCase();
+      if (m.includes("h264")) {
+        // H.264 profil de base (42xxxx) d'abord : encodage matériel
+        // le plus rapide, aucune image en attente. Profil haut ensuite.
+        const fmtp = (codec.sdpFmtpLine || "").toLowerCase();
+        return fmtp.includes("profile-level-id=42") ? 0 : 1;
+      }
+      if (m.includes("vp8")) return 2;
+      if (m.includes("vp9")) return 3;
+      if (m.includes("av1")) return 4;
+      return 5;
     };
-    const sorted = caps.codecs.slice().sort((a, b) => rank(a.mimeType) - rank(b.mimeType));
+    const sorted = caps.codecs.slice().sort((a, b) => rank(a) - rank(b));
     for (const transceiver of pc.getTransceivers()) {
       if (transceiver.receiver && transceiver.receiver.track &&
           transceiver.receiver.track.kind === "video" &&
@@ -450,9 +474,11 @@ function startLatencyMeter() {
   badge.textContent = "≈ … ms";
   latencyTimer = setInterval(async () => {
     if (!pc || !live) return;
+    applyZeroBuffer(); // réaffirmé : aucun buffer ne doit s'installer
     try {
       const stats = await pc.getStats();
       let rtt = null, jitterDelay = null, emitted = null, fps = null;
+      let decoded = null, frameW = null, frameH = null;
       stats.forEach(report => {
         if (report.type === "candidate-pair" && report.state === "succeeded" &&
             typeof report.currentRoundTripTime === "number") {
@@ -462,8 +488,19 @@ function startLatencyMeter() {
           if (typeof report.jitterBufferDelay === "number") jitterDelay = report.jitterBufferDelay;
           if (typeof report.jitterBufferEmittedCount === "number") emitted = report.jitterBufferEmittedCount;
           if (typeof report.framesPerSecond === "number") fps = report.framesPerSecond;
+          if (typeof report.framesDecoded === "number") decoded = report.framesDecoded;
+          if (typeof report.frameWidth === "number") frameW = report.frameWidth;
+          if (typeof report.frameHeight === "number") frameH = report.frameHeight;
         }
       });
+      // i/s réelles mesurées sur les images décodées, pas annoncées.
+      const now = performance.now();
+      if (decoded !== null) {
+        if (lastFrames && now > lastFrames.time) {
+          fps = (decoded - lastFrames.decoded) * 1000 / (now - lastFrames.time);
+        }
+        lastFrames = { decoded: decoded, time: now };
+      }
       let bufferMs = 0;
       if (jitterDelay !== null && emitted !== null) {
         if (lastJitter && emitted > lastJitter.emitted) {
@@ -471,15 +508,18 @@ function startLatencyMeter() {
         }
         lastJitter = { delay: jitterDelay, emitted: emitted };
       }
-      if (rtt === null && !bufferMs) return;
+      if (rtt === null && !bufferMs && fps === null) return;
       const estimate = Math.round((rtt ? rtt * 500 : 0) + Math.max(0, bufferMs));
-      badge.textContent = "≈ " + estimate + " ms" + (fps ? " · " + Math.round(fps) + " i/s" : "");
+      badge.textContent = "≈ " + estimate + " ms" +
+        (fps !== null && isFinite(fps) ? " · " + Math.round(fps) + " i/s" : "") +
+        (frameW && frameH ? " · " + frameW + "×" + frameH : "");
     } catch (e) {}
   }, 1000);
 }
 function stopLatencyMeter() {
   if (latencyTimer) { clearInterval(latencyTimer); latencyTimer = null; }
   lastJitter = null;
+  lastFrames = null;
   const badge = $("latency");
   if (badge) badge.classList.remove("on");
 }
@@ -526,15 +566,71 @@ function touchDot(ev) {
   stage.appendChild(dot);
   setTimeout(() => dot.remove(), 500);
 }
-function goFullscreen() {
+/* Plein écran qui marche partout, dans l'ordre :
+   1. vrai plein écran du conteneur (Chrome Android, bureau) : image +
+      barre de contrôle + toucher conservés ;
+   2. préfixe webkit (anciens Safari) ;
+   3. repli plein cadre CSS (Safari iPad refuse le plein écran d'un div) :
+      l'image prend tout l'écran de la page, contrôle tactile conservé ;
+   4. en dernier recours seulement, plein écran vidéo iOS
+      (webkitEnterFullscreen) — mais il masque la barre de contrôle,
+      donc on ne l'utilise que si même le repli CSS est impossible.
+   Le toucher de l'image reste branché dans tous les cas 1 à 3. */
+function isFullscreen() {
+  return !!(document.fullscreenElement || document.webkitFullscreenElement ||
+            $("stage").classList.contains("fake-fullscreen"));
+}
+async function goFullscreen() {
   const stage = $("stage");
-  if (document.fullscreenElement || !stage.requestFullscreen) return;
-  stage.requestFullscreen().catch(() => {});
+  if (isFullscreen()) return;
+  const request = stage.requestFullscreen || stage.webkitRequestFullscreen;
+  if (request) {
+    try {
+      const p = stage.requestFullscreen
+        ? stage.requestFullscreen({ navigationUI: "hide" })
+        : request.call(stage);
+      if (p && p.catch) await p;
+      if (isFullscreen()) return;
+    } catch (e) { /* refusé : on continue vers les replis */ }
+    try {
+      const p2 = request.call(stage);
+      if (p2 && p2.catch) await p2;
+      if (isFullscreen()) return;
+    } catch (e) { /* refusé aussi : repli CSS */ }
+  }
+  // Repli plein cadre CSS : toujours possible, contrôle conservé.
+  stage.classList.add("fake-fullscreen");
+  document.body.style.overflow = "hidden";
+  window.scrollTo(0, 0);
+  if (live) {
+    $("ctrlHint").textContent =
+      "Plein cadre : ton navigateur refuse le vrai plein écran, l'image prend tout l'écran de la page. Bouton ⛶ pour sortir.";
+    $("ctrlHint").classList.add("on");
+  }
+  updateFullscreenBtn();
+}
+function exitFullscreen() {
+  const stage = $("stage");
+  if (stage.classList.contains("fake-fullscreen")) {
+    stage.classList.remove("fake-fullscreen");
+    document.body.style.overflow = "";
+    updateControlUi();
+    updateFullscreenBtn();
+    return;
+  }
+  const exit = document.exitFullscreen || document.webkitExitFullscreen;
+  if (exit) { const p = exit.call(document); if (p && p.catch) p.catch(() => {}); }
 }
 function toggleFullscreen() {
-  if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
+  if (isFullscreen()) { exitFullscreen(); return; }
   goFullscreen();
 }
+function updateFullscreenBtn() {
+  $("btnFullscreen").textContent = isFullscreen() ? "Sortir du plein écran" : "Plein écran";
+  $("btnCtrlFullscreen").title = isFullscreen() ? "Sortir du plein écran" : "Plein écran";
+}
+document.addEventListener("fullscreenchange", updateFullscreenBtn);
+document.addEventListener("webkitfullscreenchange", updateFullscreenBtn);
 
 let touchStart = null;
 const stageEl = $("stage");

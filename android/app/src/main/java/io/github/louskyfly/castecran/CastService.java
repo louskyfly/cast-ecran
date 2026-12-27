@@ -178,8 +178,11 @@ public class CastService extends Service {
         }
         eglBase = EglBase.create();
         factory = PeerConnectionFactory.builder()
+                // Encodeur matériel, H.264 profil de base seulement
+                // (enableH264HighProfile=false) : le plus rapide, aucune
+                // image gardée en réserve par l'encodeur.
                 .setVideoEncoderFactory(new DefaultVideoEncoderFactory(
-                        eglBase.getEglBaseContext(), true, true))
+                        eglBase.getEglBaseContext(), true, false))
                 .setVideoDecoderFactory(new DefaultVideoDecoderFactory(
                         eglBase.getEglBaseContext()))
                 .createPeerConnectionFactory();
@@ -201,18 +204,20 @@ public class CastService extends Service {
         wm.getDefaultDisplay().getRealMetrics(metrics);
         int width = metrics.widthPixels;
         int height = metrics.heightPixels;
-        // Basse latence : on privilégie fluidité et réactivité sur la
-        // netteté. Plafond 1080 px de large, capture à 60 i/s ; WebRTC
-        // baisse ensuite résolution/débit tout seul si le Wi-Fi faiblit
-        // (degradationPreference MAINTAIN_FRAMERATE ci-dessous).
-        int maxWidth = 1080;
-        if (width > maxWidth) {
-            height = Math.round(height * (maxWidth / (float) width));
-            width = maxWidth;
+        // Fluidité d'abord, netteté ensuite (test réel : 1080 px / 60 i/s
+        // saturait, image lente et saccadée). Plafond 720 px de large et
+        // 1280 px de haut, capture à 30 i/s stables : l'encodeur suit
+        // sans file d'attente, une image en retard est jetée plutôt
+        // qu'affichée en retard. WebRTC baisse ensuite la résolution
+        // tout seul si le réseau faiblit (MAINTAIN_FRAMERATE ci-dessous).
+        float scale = Math.min(720f / width, 1280f / height);
+        if (scale < 1f) {
+            width = Math.round(width * scale);
+            height = Math.round(height * scale);
         }
         width -= width % 2;
         height -= height % 2;
-        capturer.startCapture(width, height, 60);
+        capturer.startCapture(width, height, 30);
 
         VideoTrack videoTrack = factory.createVideoTrack("screen", videoSource);
 
@@ -240,6 +245,12 @@ public class CastService extends Service {
         PeerConnection.RTCConfiguration config =
                 new PeerConnection.RTCConfiguration(iceServers);
         config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
+        // Chemin direct préféré : ICE classe naturellement les candidats
+        // directs avant le relais TURN, qui ne sert que si aucun direct
+        // ne passe (réseaux différents, pare-feu d'école).
+        config.iceTransportsType = PeerConnection.IceTransportsType.ALL;
+        config.bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE;
+        config.rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE;
 
         peerConnection = factory.createPeerConnection(config, new PeerConnection.Observer() {
             @Override public void onSignalingChange(PeerConnection.SignalingState state) {}
@@ -284,10 +295,12 @@ public class CastService extends Service {
     }
 
     /**
-     * Encodage basse latence : 60 i/s visées, débit généreux mais borné,
-     * et en cas de Wi-Fi faible on garde la fluidité en baissant la
-     * résolution plutôt que l'inverse. L'encodeur matériel est déjà
-     * préféré par DefaultVideoEncoderFactory.
+     * Encodage fluide d'abord : 30 i/s stables, débit initial bas avec
+     * montée prudente (plafond 2,5 Mbit/s, départ signalé dans le SDP),
+     * et en cas de réseau faible on baisse la résolution avant de créer
+     * du retard (MAINTAIN_FRAMERATE), jamais l'inverse. Encodeur
+     * matériel H.264 profil de base, aucune file d'images en attente :
+     * une image en retard est jetée, pas affichée en retard.
      */
     private void applyLowLatencyParams(RtpSender sender) {
         try {
@@ -295,9 +308,10 @@ public class CastService extends Service {
             params.degradationPreference =
                     RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE;
             for (RtpParameters.Encoding encoding : params.encodings) {
-                encoding.maxFramerate = 60;
-                encoding.minBitrateBps = 300_000;
-                encoding.maxBitrateBps = 6_000_000;
+                encoding.maxFramerate = 30;
+                encoding.minBitrateBps = 150_000;
+                encoding.maxBitrateBps = 2_500_000;
+                encoding.scaleResolutionDownBy = 1.0;
             }
             sender.setParameters(params);
         } catch (Exception ignored) {
@@ -314,6 +328,7 @@ public class CastService extends Service {
         try {
             String[] lines = sdp.split("\r\n");
             java.util.Map<String, String> codecByPt = new java.util.HashMap<>();
+            java.util.Set<String> baselinePts = new java.util.HashSet<>();
             int mIndex = -1;
             for (int i = 0; i < lines.length; i++) {
                 String line = lines[i];
@@ -327,30 +342,46 @@ public class CastService extends Service {
                         codecByPt.put(pt, codec.toUpperCase());
                     }
                 }
+                // H.264 profil de base : profile-level-id=42xxxx
+                if (line.startsWith("a=fmtp:")
+                        && line.toLowerCase().contains("profile-level-id=42")) {
+                    String rest = line.substring("a=fmtp:".length());
+                    int space = rest.indexOf(' ');
+                    if (space > 0) baselinePts.add(rest.substring(0, space));
+                }
             }
             if (mIndex < 0) return sdp;
             String[] parts = lines[mIndex].split(" ");
             if (parts.length < 4) return sdp;
             List<String> pts = new ArrayList<>();
             for (int i = 3; i < parts.length; i++) pts.add(parts[i]);
-            pts.sort((a, b) -> Integer.compare(codecRank(codecByPt.get(a)),
-                                               codecRank(codecByPt.get(b))));
+            pts.sort((a, b) -> Integer.compare(
+                    codecRank(codecByPt.get(a), baselinePts.contains(a)),
+                    codecRank(codecByPt.get(b), baselinePts.contains(b))));
             StringBuilder rebuilt = new StringBuilder();
             for (int i = 0; i < 3; i++) rebuilt.append(parts[i]).append(' ');
             rebuilt.append(String.join(" ", pts));
             lines[mIndex] = rebuilt.toString();
-            return String.join("\r\n", lines) + "\r\n";
+            // Débit de départ bas (1,2 Mbit/s) : montée prudente ensuite
+            // par le contrôle de congestion, plutôt qu'un départ qui
+            // sature et crée du retard dès la première seconde.
+            List<String> out = new ArrayList<>();
+            for (int i = 0; i < lines.length; i++) {
+                out.add(lines[i]);
+                if (i == mIndex) out.add("b=AS:1200");
+            }
+            return String.join("\r\n", out) + "\r\n";
         } catch (Exception e) {
             return sdp;
         }
     }
 
-    private int codecRank(String codec) {
-        if ("H264".equals(codec)) return 0;
-        if ("VP8".equals(codec)) return 1;
-        if ("VP9".equals(codec)) return 2;
-        if ("AV1".equals(codec)) return 3;
-        return 4; // rtx, red, ulpfec... restent après les codecs vidéo
+    private int codecRank(String codec, boolean baseline) {
+        if ("H264".equals(codec)) return baseline ? 0 : 1;
+        if ("VP8".equals(codec)) return 2;
+        if ("VP9".equals(codec)) return 3;
+        if ("AV1".equals(codec)) return 4;
+        return 5; // rtx, red, ulpfec... restent après les codecs vidéo
     }
 
     /** Dit à la tablette si le contrôle tactile est activé ici. */
