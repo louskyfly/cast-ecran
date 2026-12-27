@@ -44,7 +44,7 @@ import org.webrtc.ScreenCapturerAndroid;
 import org.webrtc.SdpObserver;
 import org.webrtc.SessionDescription;
 import org.webrtc.SurfaceTextureHelper;
-import org.webrtc.VideoCapturer;
+import org.webrtc.CapturerObserver;
 import org.webrtc.VideoFrame;
 import org.webrtc.VideoSource;
 import org.webrtc.VideoTrack;
@@ -444,10 +444,10 @@ public class CastService extends Service {
      * On ne libère pas l'image jetée : c'est le capturer qui la libère
      * après notre retour, comme pour les images transmises.
      */
-    private class BatteryFrameGate implements VideoCapturer.CapturerObserver {
-        private final VideoCapturer.CapturerObserver delegate;
+    private class BatteryFrameGate implements CapturerObserver {
+        private final CapturerObserver delegate;
 
-        BatteryFrameGate(VideoCapturer.CapturerObserver delegate) {
+        BatteryFrameGate(CapturerObserver delegate) {
             this.delegate = delegate;
         }
 
@@ -457,18 +457,6 @@ public class CastService extends Service {
 
         @Override public void onCapturerStopped() {
             delegate.onCapturerStopped();
-        }
-
-        @Override public void onByteBufferFrameCaptured(
-                byte[] data, int width, int height, int rotation, long timestamp) {
-            delegate.onByteBufferFrameCaptured(data, width, height, rotation, timestamp);
-        }
-
-        @Override public void onTextureFrameCaptured(
-                int width, int height, int oesTextureId, float[] transformMatrix,
-                int rotation, long timestamp) {
-            delegate.onTextureFrameCaptured(
-                    width, height, oesTextureId, transformMatrix, rotation, timestamp);
         }
 
         @Override public void onFrameCaptured(VideoFrame frame) {
