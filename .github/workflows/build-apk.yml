@@ -1,0 +1,48 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Installer JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Installer les paquets SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Installer Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Compiler l'APK debug
+        working-directory: android
+        run: gradle assembleDebug --stacktrace
+
+      - name: Préparer l'APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk cast-ecran.apk
+
+      - name: Publier l'APK en release apk-latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete apk-latest --yes --cleanup-tag || true
+          gh release create apk-latest cast-ecran.apk \
+            --title "Cast Écran APK (dernier build)" \
+            --notes "APK Android émetteur de Cast Écran, reconstruit automatiquement à chaque push sur main. Télécharge cast-ecran.apk sur le téléphone, autorise l'installation depuis ton navigateur, puis installe. La tablette reste sur le site récepteur."
