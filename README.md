@@ -14,7 +14,7 @@ L'écran du téléphone sur la tablette, en direct, contrôlable au toucher, san
 5. Les fois suivantes : ouvrir le site sur la tablette (connexion automatique, aucun code), ouvrir l'APK et toucher « Partager mon écran ». Android demande quand même d'accepter le partage d'écran à chaque session, c'est une règle du système, impossible à enlever. Le code, lui, n'est plus jamais à retaper.
 6. Pour changer de téléphone ou repartir de zéro : « Changer d'appareil » sur la tablette (nouveau code) et « Oublier l'appairage » dans l'APK.
 
-Les deux appareils sur le **même Wi-Fi** donnent la meilleure fluidité et le plus petit délai. Pas de son pour l'instant, image seulement.
+**Réseaux différents, par exemple au lycée : prévu.** Téléphone et tablette n'ont pas besoin du même Wi-Fi : la connexion passe par Internet, avec un relais TURN gratuit (Open Relay, ports 80 et 443 en TCP/TLS) pour traverser les réseaux séparés et les pare-feux d'école, et la signalisation passe par deux brokers MQTT en parallèle, dont un sur le port 443 qui ressemble à du web normal. Le délai sera un peu plus grand que sur le même Wi-Fi, mais visé quasi instantané, et la qualité baisse toute seule si le réseau du lycée rame, pour garder la fluidité. Vérité simple : si le Wi-Fi du lycée bloque tout sauf quelques sites autorisés, rien ne peut passer, aucune app ne peut contourner ça proprement. À tester sur place. Pas de son pour l'instant, image seulement.
 
 Télécharger l'APK : https://github.com/louskyfly/cast-ecran/releases/download/apk-latest/cast-ecran.apk
 Il est reconstruit automatiquement par GitHub Actions à chaque push sur `main` (release `apk-latest`).
@@ -25,7 +25,7 @@ Il est reconstruit automatiquement par GitHub Actions à chaque push sur `main` 
 - **Qui a ce code peut voir et contrôler le téléphone : ne le partage avec personne.** En cas de doute, « Changer d'appareil » sur la tablette crée un nouveau code et l'ancien ne sert plus.
 - Le contrôle ne marche que si Lou l'a activé lui-même dans l'accessibilité Android. Sans activation, la tablette voit l'écran mais ses touches ne font rien, et elle l'affiche.
 - Le service d'accessibilité ne lit pas le contenu de l'écran (`canRetrieveWindowContent=false`) : il exécute uniquement les gestes reçus.
-- Aucune donnée stockée sur un serveur : le flux vidéo va directement du téléphone à la tablette, seuls l'échange de connexion et les commandes tactiles transitent par le broker MQTT public.
+- Aucune donnée stockée sur un serveur : le flux vidéo va directement du téléphone à la tablette quand c'est possible ; sur des réseaux différents, il peut passer par le relais TURN gratuit Open Relay, chiffré de bout en bout entre les deux appareils, le relais ne peut pas le lire. L'échange de connexion et les commandes tactiles transitent par les brokers MQTT publics.
 
 ## Image quasi instantanée : ce qui est fait, et la vérité
 
@@ -33,7 +33,7 @@ Réglages basse latence appliqués des deux côtés :
 
 - **Capture 60 i/s**, résolution plafonnée à 1080 px de large : fluidité et réactivité privilégiées sur la netteté.
 - **Encodage matériel préféré**, codec **H.264 en premier** (offre SDP réordonnée côté téléphone, préférence de codecs côté tablette), VP8 en secours.
-- **Débit adapté** : 1,5 à 10 Mbit/s, 60 i/s visées, et si le Wi-Fi faiblit, WebRTC baisse la résolution en gardant la fluidité (`MAINTAIN_FRAMERATE`) au lieu de saccader.
+- **Débit adapté** : 0,3 à 6 Mbit/s, départ prudent pour les réseaux d'école, 60 i/s visées, et si le Wi-Fi faiblit, WebRTC baisse la résolution en gardant la fluidité (`MAINTAIN_FRAMERATE`) au lieu de saccader.
 - **Aucun buffer côté tablette** : `playoutDelayHint = 0` et `jitterBufferTarget = 0`, les images sont affichées dès leur arrivée.
 - **Commandes tactiles immédiates** : chaque toucher part tout de suite par MQTT, sans regroupement ni attente.
 - **Délai estimé affiché** discrètement en haut à droite de l'image (« ≈ xx ms · yy i/s ») : moitié du temps aller-retour réseau + temps passé dans le buffer de réception. C'est une estimation, pas une mesure bout en bout exacte.
@@ -56,8 +56,8 @@ Le contournement intégré à l'APK : le bouton **« Écran noir »** recouvre l
 - **Contrôle** : `ControlService`, service d'accessibilité (`canPerformGestures=true`, config `res/xml/accessibility_service_config.xml`). Reçoit `{"type":"control","action":"tap"|"longpress"|"swipe"|"back"|"home"|"recents", ...}` en coordonnées normalisées 0-1, exécute via `dispatchGesture` et `performGlobalAction`. Le téléphone répond `control-status` pour dire à la tablette si le contrôle est activé.
 - **Appairage mémorisé** : code en `localStorage` côté tablette (avec drapeau « appairé » posé à la première connexion réussie, le code ne s'affiche alors plus), code en `SharedPreferences` côté APK, prérempli et reconnexion automatique. Réinitialisation : « Changer d'appareil » (tablette) / « Oublier l'appairage » (APK).
 - **Librairie WebRTC** : `io.getstream:stream-webrtc-android:1.3.10`, fork maintenu de libwebrtc avec le même package `org.webrtc.*`. L'ancien `org.webrtc:google-webrtc` est mort depuis 2020 et ne résout plus sur les dépôts Gradle.
-- **Signalisation et commandes** : MQTT public gratuit (broker EMQX, `wss://broker.emqx.io:8084/mqtt`), aucun compte, aucun coût. Topics `lou-cast-ecran/<code>/to-tablet` et `.../to-phone`, messages JSON offer/answer/ICE, `hello`, `control`, `control-status`. Côté site : MQTT.js via CDN. Côté APK : client Eclipse Paho. PeerJS a été écarté : parler son protocole depuis du natif est fragile et non documenté.
-- **Récepteur web** : `RTCPeerConnection` standard, STUN Google gratuit, aucun serveur relais payant, plein écran sur le conteneur vidéo (image + barre de contrôle), coordonnées tactiles corrigées des bandes noires (`object-fit: contain`).
+- **Signalisation et commandes** : MQTT public gratuit, deux brokers en parallèle des deux côtés, EMQX `wss://broker.emqx.io:8084/mqtt` et Eclipse `wss://mqtt.eclipseprojects.io:443/mqtt` (port 443, passe les pare-feux qui ne laissent que le web). Publication sur les deux, dédoublonnage par identifiant de message : peu importe quel broker passe sur chaque réseau, les appareils se retrouvent. Aucun compte, aucun coût. Topics `lou-cast-ecran/<code>/to-tablet` et `.../to-phone`, messages JSON offer/answer/ICE, `hello`, `control`, `control-status`. Côté site : MQTT.js via CDN. Côté APK : client Eclipse Paho. PeerJS a été écarté : parler son protocole depuis du natif est fragile et non documenté.
+- **Récepteur web** : `RTCPeerConnection` standard, STUN Google et Open Relay, relais TURN gratuit Open Relay (`openrelay.metered.ca`, ports 80 et 443, TCP et TLS, identifiants publics du projet) des deux côtés pour les réseaux différents, plein écran sur le conteneur vidéo (image + barre de contrôle), coordonnées tactiles corrigées des bandes noires (`object-fit: contain`).
 - PWA installable côté tablette (manifest + service worker réseau d'abord). Chemins relatifs, compatible GitHub Pages sous `/cast-ecran/`.
 
 ## Limites connues
@@ -65,7 +65,7 @@ Le contournement intégré à l'APK : le bouton **« Écran noir »** recouvre l
 - Le contrôle exige l'activation manuelle de l'accessibilité, une fois, par Lou. Certains écrans sécurisés (code PIN, empreinte, certaines applis bancaires, fenêtres `FLAG_SECURE`) ne sont ni capturables ni contrôlables : Android l'interdit, et c'est très bien ainsi.
 - Pas de pincement à deux doigts (zoom) pour l'instant : un seul doigt, tap / swipe / appui long.
 - Image seulement, pas de son du téléphone.
-- Qualité, fluidité et délai dépendent du Wi-Fi. Sur deux réseaux différents, la connexion peut échouer (NAT strict) car aucun serveur relais TURN n'est utilisé.
-- Le broker MQTT public est un service gratuit tiers : s'il tombe, la connexion et les commandes ne passent plus (le flux vidéo, lui, reste direct entre appareils).
+- Qualité, fluidité et délai dépendent des réseaux. Sur deux réseaux différents, le relais TURN gratuit aide à traverser, mais c'est un service public partagé : il peut être lent ou saturé, et si le Wi-Fi du lycée bloque tout, rien ne passe. À tester sur place.
+- Les brokers MQTT et le relais TURN sont des services gratuits tiers : si les deux brokers tombent, la connexion et les commandes ne passent plus.
 - APK debug signé avec la clé debug : usage perso, pas de Play Store. À chaque nouveau build, réinstaller par-dessus garde l'app, l'appairage et l'activation d'accessibilité.
 - Le voile noir n'éteint pas physiquement l'écran : sur dalle LCD, un léger rétroéclairage reste visible dans le noir complet. Sur OLED, le noir est quasi parfait.

@@ -1,5 +1,5 @@
 "use strict";
-const CACHE = "cast-ecran-v3";
+const CACHE = "cast-ecran-v4";
 const ASSETS = ["./", "index.html", "manifest.webmanifest", "icon.svg"];
 
 self.addEventListener("install", event => {

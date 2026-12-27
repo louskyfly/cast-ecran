@@ -178,9 +178,23 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const BROKER = "wss://broker.emqx.io:8084/mqtt";
+/* Deux brokers en parallèle : EMQX (8084) et Eclipse (443, passe les
+   pare-feux d'école qui ne laissent que le web). Les deux appareils se
+   connectent aux deux, publient sur les deux, et dédoublonnent par id :
+   peu importe lequel passe sur chaque réseau, ils se retrouvent. */
+const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://mqtt.eclipseprojects.io:443/mqtt"];
+const ICE_SERVERS = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:openrelay.metered.ca:80" },
+  { urls: ["turn:openrelay.metered.ca:80", "turn:openrelay.metered.ca:443",
+           "turn:openrelay.metered.ca:80?transport=tcp",
+           "turn:openrelay.metered.ca:443?transport=tcp",
+           "turns:openrelay.metered.ca:443?transport=tcp"],
+    username: "openrelayproject", credential: "openrelayproject" }
+];
 
-let mqttClient = null;
+let mqttClients = [];
+let seenMsgIds = new Set();
 let pc = null;
 let currentCode = null;
 let remoteSet = false;
@@ -227,7 +241,8 @@ function show(id) {
 }
 function cleanupReceiver() {
   if (pc) { try { pc.close(); } catch (e) {} pc = null; }
-  if (mqttClient) { try { mqttClient.end(true); } catch (e) {} mqttClient = null; }
+  for (const c of mqttClients) { try { c.end(true); } catch (e) {} }
+  mqttClients = []; seenMsgIds = new Set();
   remoteSet = false;
   pendingCandidates = [];
   live = false;
@@ -238,8 +253,11 @@ function cleanupReceiver() {
 }
 function topic(code, dir) { return "lou-cast-ecran/" + code + "/" + dir; }
 function publish(msg) {
-  if (mqttClient && mqttClient.connected && currentCode) {
-    mqttClient.publish(topic(currentCode, "to-phone"), JSON.stringify(msg), { qos: 0 });
+  if (!currentCode) return;
+  msg.id = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+  const payload = JSON.stringify(msg);
+  for (const c of mqttClients) {
+    if (c.connected) c.publish(topic(currentCode, "to-phone"), payload, { qos: 0 });
   }
 }
 
@@ -266,28 +284,36 @@ function startReceiver(forceNew) {
     setStatus("La bibliothèque de connexion n'a pas chargé. Vérifie ta connexion internet puis recharge la page.", "err");
     return;
   }
-  mqttClient = mqtt.connect(BROKER, {
-    clientId: "lou-cast-tablet-" + Math.random().toString(36).slice(2, 10),
-    clean: true,
-    connectTimeout: 15000,
-    reconnectPeriod: 3000
-  });
-  mqttClient.on("connect", () => {
-    mqttClient.subscribe(topic(currentCode, "to-tablet"), { qos: 0 });
-    // Demande au téléphone si le contrôle tactile est activé chez lui.
-    publish({ type: "hello" });
-    if (live) return;
-    setStatus(paired
-      ? "Prêt, appairage mémorisé. Ouvre l'APK sur ton téléphone et touche « Partager mon écran » : ça se connecte tout seul."
-      : "Prêt. Tape le code " + currentCode + " dans l'APK Cast Écran sur ton téléphone, une seule fois.", "wait");
-  });
-  mqttClient.on("message", (t, payload) => {
-    let msg;
-    try { msg = JSON.parse(payload.toString()); } catch (e) { return; }
-    handleSignal(msg);
-  });
-  mqttClient.on("reconnect", () => setStatus("Connexion au service perdue, reconnexion…", "wait"));
-  mqttClient.on("error", () => setStatus("Erreur de connexion au service de signalisation. Vérifie le Wi-Fi, puis touche « Changer d'appareil » si ça dure.", "err"));
+  let announcedReady = false;
+  for (const broker of BROKERS) {
+    const client = mqtt.connect(broker, {
+      clientId: "lou-cast-tablet-" + Math.random().toString(36).slice(2, 10),
+      clean: true,
+      connectTimeout: 12000,
+      reconnectPeriod: 4000
+    });
+    mqttClients.push(client);
+    client.on("connect", () => {
+      client.subscribe(topic(currentCode, "to-tablet"), { qos: 0 });
+      publish({ type: "hello" });
+      if (live || announcedReady) return;
+      announcedReady = true;
+      setStatus(paired
+        ? "Prêt, appairage mémorisé. Ouvre l'APK sur ton téléphone et touche « Partager mon écran » : ça se connecte tout seul, même sur des réseaux différents."
+        : "Prêt. Tape le code " + currentCode + " dans l'APK Cast Écran sur ton téléphone, une seule fois.", "wait");
+    });
+    client.on("message", (t, payload) => {
+      let msg;
+      try { msg = JSON.parse(payload.toString()); } catch (e) { return; }
+      if (msg.id) { if (seenMsgIds.has(msg.id)) return; seenMsgIds.add(msg.id);
+        if (seenMsgIds.size > 500) seenMsgIds = new Set([...seenMsgIds].slice(-200)); }
+      handleSignal(msg);
+    });
+    client.on("error", () => {
+      if (!mqttClients.some(c => c.connected) && !live)
+        setStatus("Connexion au service difficile sur ce réseau, nouvel essai automatique… Si le Wi-Fi du lycée bloque tout, rien ne peut passer.", "wait");
+    });
+  }
 }
 
 async function handleSignal(msg) {
@@ -296,7 +322,7 @@ async function handleSignal(msg) {
     remoteSet = false;
     pendingCandidates = [];
     pc = new RTCPeerConnection({
-      iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+      iceServers: ICE_SERVERS
     });
     pc.ontrack = ev => {
       $("remote").srcObject = ev.streams[0];

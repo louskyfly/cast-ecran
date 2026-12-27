@@ -61,7 +61,12 @@ public class CastService extends Service {
     public static final String EXTRA_RESULT_CODE = "resultCode";
     public static final String EXTRA_DATA = "data";
 
-    private static final String BROKER = "wss://broker.emqx.io:8084/mqtt";
+    // Deux brokers en parallèle (EMQX 8084 + Eclipse 443 pour les pare-feux
+    // d'école) : on publie sur les deux, on dédoublonne par id à la réception.
+    private static final String[] BROKERS = {
+            "wss://broker.emqx.io:8084/mqtt",
+            "wss://mqtt.eclipseprojects.io:443/mqtt"
+    };
     private static final int NOTIFICATION_ID = 42;
     private static final String CHANNEL_ID = "cast-ecran";
 
@@ -85,7 +90,9 @@ public class CastService extends Service {
     private ScreenCapturerAndroid capturer;
     private SurfaceTextureHelper surfaceHelper;
     private PeerConnection peerConnection;
-    private MqttAsyncClient mqtt;
+    private final List<MqttAsyncClient> mqttClients = new ArrayList<>();
+    private final java.util.Set<String> seenMsgIds = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private boolean offerSent = false;
     private PowerManager.WakeLock wakeLock;
     private boolean started = false;
     private static boolean factoryInitialized = false;
@@ -212,6 +219,24 @@ public class CastService extends Service {
         List<PeerConnection.IceServer> iceServers = new ArrayList<>();
         iceServers.add(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302")
                 .createIceServer());
+        iceServers.add(PeerConnection.IceServer.builder("stun:openrelay.metered.ca:80")
+                .createIceServer());
+        // Relais TURN gratuit Open Relay (ports 80/443, TCP et TLS) pour
+        // traverser les NAT différents, téléphone et tablette sur des
+        // réseaux séparés, pare-feu d'école compris.
+        String[] turnUrls = {
+                "turn:openrelay.metered.ca:80",
+                "turn:openrelay.metered.ca:443",
+                "turn:openrelay.metered.ca:80?transport=tcp",
+                "turn:openrelay.metered.ca:443?transport=tcp",
+                "turns:openrelay.metered.ca:443?transport=tcp"
+        };
+        for (String url : turnUrls) {
+            iceServers.add(PeerConnection.IceServer.builder(url)
+                    .setUsername("openrelayproject")
+                    .setPassword("openrelayproject")
+                    .createIceServer());
+        }
         PeerConnection.RTCConfiguration config =
                 new PeerConnection.RTCConfiguration(iceServers);
         config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
@@ -234,8 +259,8 @@ public class CastService extends Service {
                     report("En direct sur la tablette. Tu peux passer en écran noir.");
                 } else if (state == PeerConnection.IceConnectionState.DISCONNECTED
                         || state == PeerConnection.IceConnectionState.FAILED) {
-                    report("Lien coupé avec la tablette. Vérifie que les deux appareils "
-                            + "sont sur le même Wi-Fi, puis relance.");
+                    report("Lien coupé avec la tablette. Vérifie la connexion internet "
+                            + "des deux appareils, puis relance.");
                 }
             }
 
@@ -271,8 +296,8 @@ public class CastService extends Service {
                     RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE;
             for (RtpParameters.Encoding encoding : params.encodings) {
                 encoding.maxFramerate = 60;
-                encoding.minBitrateBps = 1_500_000;
-                encoding.maxBitrateBps = 10_000_000;
+                encoding.minBitrateBps = 300_000;
+                encoding.maxBitrateBps = 6_000_000;
             }
             sender.setParameters(params);
         } catch (Exception ignored) {
@@ -339,47 +364,53 @@ public class CastService extends Service {
         }
     }
 
-    private void connectMqtt() throws Exception {
-        String clientId = "lou-cast-phone-" + UUID.randomUUID().toString().substring(0, 8);
-        mqtt = new MqttAsyncClient(BROKER, clientId, new MemoryPersistence());
-        mqtt.setCallback(new MqttCallback() {
-            @Override
-            public void connectionLost(Throwable cause) {
-                report("Connexion au service de signalisation perdue. "
-                        + "Vérifie le Wi-Fi, puis relance le partage.");
+    private void connectMqtt() {
+        for (String broker : BROKERS) {
+            try {
+                String clientId = "lou-cast-phone-" + UUID.randomUUID().toString().substring(0, 8);
+                MqttAsyncClient client = new MqttAsyncClient(broker, clientId, new MemoryPersistence());
+                mqttClients.add(client);
+                client.setCallback(new MqttCallback() {
+                    @Override
+                    public void connectionLost(Throwable cause) {
+                        boolean anyConnected = false;
+                        for (MqttAsyncClient c : mqttClients) if (c.isConnected()) anyConnected = true;
+                        if (!anyConnected) {
+                            report("Connexion au service perdue. Vérifie internet, puis relance.");
+                        }
+                    }
+                    @Override
+                    public void messageArrived(String topic, MqttMessage message) {
+                        handleSignal(new String(message.getPayload(), StandardCharsets.UTF_8));
+                    }
+                    @Override
+                    public void deliveryComplete(IMqttDeliveryToken token) {}
+                });
+                MqttConnectOptions options = new MqttConnectOptions();
+                options.setCleanSession(true);
+                options.setConnectionTimeout(12);
+                options.setKeepAliveInterval(30);
+                options.setAutomaticReconnect(true);
+                client.connect(options, null, new IMqttActionListener() {
+                    @Override
+                    public void onSuccess(IMqttToken token) {
+                        try { client.subscribe(topicToPhone, 0); } catch (Exception ignored) {}
+                        publishControlStatus();
+                        if (!offerSent) { offerSent = true; createOffer(); }
+                    }
+                    @Override
+                    public void onFailure(IMqttToken token, Throwable e) {
+                        boolean anyConnected = false;
+                        for (MqttAsyncClient c : mqttClients) if (c.isConnected()) anyConnected = true;
+                        if (!anyConnected) {
+                            report("Impossible de joindre le service de signalisation. "
+                                    + "Vérifie la connexion internet du téléphone.");
+                        }
+                    }
+                });
+            } catch (Exception ignored) {
             }
-
-            @Override
-            public void messageArrived(String topic, MqttMessage message) {
-                handleSignal(new String(message.getPayload(), StandardCharsets.UTF_8));
-            }
-
-            @Override
-            public void deliveryComplete(IMqttDeliveryToken token) {}
-        });
-        MqttConnectOptions options = new MqttConnectOptions();
-        options.setCleanSession(true);
-        options.setConnectionTimeout(15);
-        options.setKeepAliveInterval(30);
-        mqtt.connect(options, null, new IMqttActionListener() {
-            @Override
-            public void onSuccess(IMqttToken token) {
-                try {
-                    mqtt.subscribe(topicToPhone, 0);
-                } catch (Exception e) {
-                    report("Impossible de s'abonner au canal de la tablette.");
-                    return;
-                }
-                publishControlStatus();
-                createOffer();
-            }
-
-            @Override
-            public void onFailure(IMqttToken token, Throwable e) {
-                report("Impossible de joindre le service de signalisation. "
-                        + "Vérifie la connexion internet du téléphone.");
-            }
-        });
+        }
     }
 
     private void createOffer() {
@@ -416,6 +447,12 @@ public class CastService extends Service {
     private void handleSignal(String payload) {
         try {
             JSONObject msg = new JSONObject(payload);
+            String mid = msg.optString("id", "");
+            if (!mid.isEmpty()) {
+                if (seenMsgIds.contains(mid)) return;
+                seenMsgIds.add(mid);
+                if (seenMsgIds.size() > 500) seenMsgIds.clear();
+            }
             String type = msg.optString("type");
             if ("answer".equals(type)) {
                 SessionDescription answer = new SessionDescription(
@@ -470,11 +507,17 @@ public class CastService extends Service {
 
     private void publish(JSONObject msg) {
         try {
-            if (mqtt != null && mqtt.isConnected()) {
-                MqttMessage message = new MqttMessage(
-                        msg.toString().getBytes(StandardCharsets.UTF_8));
-                message.setQos(0);
-                mqtt.publish(topicToTablet, message);
+            msg.put("id", UUID.randomUUID().toString().substring(0, 12));
+            byte[] payload = msg.toString().getBytes(StandardCharsets.UTF_8);
+            for (MqttAsyncClient client : mqttClients) {
+                try {
+                    if (client.isConnected()) {
+                        MqttMessage message = new MqttMessage(payload);
+                        message.setQos(0);
+                        client.publish(topicToTablet, message);
+                    }
+                } catch (Exception ignored) {
+                }
             }
         } catch (Exception ignored) {
         }
@@ -488,14 +531,12 @@ public class CastService extends Service {
     @Override
     public void onDestroy() {
         try {
-            if (mqtt != null) {
-                if (mqtt.isConnected()) {
-                    JSONObject bye = new JSONObject();
-                    bye.put("type", "bye");
-                    publish(bye);
-                    mqtt.disconnect();
-                }
-                mqtt.close();
+            JSONObject bye = new JSONObject();
+            bye.put("type", "bye");
+            publish(bye);
+            for (MqttAsyncClient client : mqttClients) {
+                try { if (client.isConnected()) client.disconnect(); } catch (Exception ignored) {}
+                try { client.close(); } catch (Exception ignored) {}
             }
         } catch (Exception ignored) {
         }
