@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>Cast Écran</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; height: 100%; background: #050505; color: #f5f5f5;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { min-height: 100dvh; display: flex; flex-direction: column; }
+  button { font: inherit; cursor: pointer; }
+  button:active { transform: scale(.97); }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+  /* ---------- Écran de choix ---------- */
+  #home { flex: 1; display: flex; flex-direction: column; justify-content: center;
+    gap: 18px; padding: 28px 22px calc(28px + env(safe-area-inset-bottom)); max-width: 520px; width: 100%; margin: 0 auto; }
+  #home h1 { font-size: 34px; margin: 0; letter-spacing: -.5px; }
+  #home .sub { color: #a8a8a8; margin: 0 0 8px; line-height: 1.45; }
+  .role { display: block; width: 100%; text-align: left; background: #141414; color: #fff;
+    border: 1px solid #2b2b2b; border-radius: 20px; padding: 22px; transition: background .15s; }
+  .role strong { display: block; font-size: 20px; margin-bottom: 6px; }
+  .role span { color: #a8a8a8; font-size: 15px; line-height: 1.4; }
+  .note { background: #101010; border: 1px solid #262626; border-radius: 16px;
+    padding: 16px; color: #c9c9c9; font-size: 14px; line-height: 1.5; }
+  .note strong { color: #fff; }
+
+  /* ---------- Panneaux rôle ---------- */
+  .panel { flex: 1; display: none; flex-direction: column; padding: 22px;
+    padding-bottom: calc(22px + env(safe-area-inset-bottom)); max-width: 720px; width: 100%; margin: 0 auto; }
+  .panel.on { display: flex; }
+  .topbar { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
+  .back { background: #1a1a1a; color: #fff; border: 1px solid #2e2e2e; border-radius: 999px;
+    width: 44px; height: 44px; font-size: 20px; flex: none; }
+  .topbar h2 { margin: 0; font-size: 22px; }
+  .status { display: flex; align-items: center; gap: 10px; background: #101010;
+    border: 1px solid #262626; border-radius: 14px; padding: 13px 16px; font-size: 15px; line-height: 1.4; }
+  .dot { width: 11px; height: 11px; border-radius: 50%; background: #777; flex: none; }
+  .dot.wait { background: #e8b93e; }
+  .dot.ok { background: #3ecf6e; }
+  .dot.err { background: #e5484d; }
+
+  /* Réception */
+  #codeBox { text-align: center; padding: 26px 10px 8px; }
+  #codeBox .lbl { color: #a8a8a8; font-size: 15px; }
+  #bigCode { font-size: clamp(56px, 16vw, 96px); font-weight: 800; letter-spacing: .12em;
+    margin: 6px 0 2px; font-variant-numeric: tabular-nums; }
+  #codeBox .hint { color: #a8a8a8; font-size: 14px; line-height: 1.45; }
+  #stage { position: relative; flex: 1; min-height: 220px; margin-top: 18px; background: #000;
+    border: 1px solid #262626; border-radius: 18px; overflow: hidden; }
+  #remote { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+  #stageEmpty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #8a8a8a; text-align: center; padding: 24px; line-height: 1.5; }
+  .row { display: flex; gap: 12px; margin-top: 16px; flex-wrap: wrap; }
+  .btn { flex: 1; min-width: 150px; background: #fff; color: #000; border: 0; border-radius: 999px;
+    padding: 16px 20px; font-size: 16px; font-weight: 700; }
+  .btn.ghost { background: #1a1a1a; color: #fff; border: 1px solid #2e2e2e; font-weight: 600; }
+  .btn:disabled { opacity: .45; }
+
+  /* Envoi */
+  #codeInput { width: 100%; background: #101010; border: 1px solid #333; border-radius: 18px;
+    color: #fff; font-size: 40px; font-weight: 800; letter-spacing: .25em; text-align: center;
+    padding: 18px 10px; outline: none; font-variant-numeric: tabular-nums; }
+  #codeInput:focus { border-color: #fff; }
+  .field-lbl { color: #a8a8a8; font-size: 15px; margin: 6px 0 10px; }
+  #localWrap { display: none; margin-top: 18px; background: #000; border: 1px solid #262626;
+    border-radius: 18px; overflow: hidden; }
+  #localWrap.on { display: block; }
+  #local { width: 100%; max-height: 38dvh; object-fit: contain; background: #000; display: block; }
+  .black-btn { background: #000; color: #fff; border: 1px solid #444; }
+
+  /* Voile noir plein écran */
+  #veil { position: fixed; inset: 0; background: #000; z-index: 50; display: none;
+    align-items: center; justify-content: center; }
+  #veil.on { display: flex; }
+  #veil .veil-hint { color: #1c1c1c; font-size: 14px; text-align: center; padding: 20px; line-height: 1.6; }
+</style>
+</head>
+<body>
+
+<!-- Choix du rôle -->
+<main id="home">
+  <h1>Cast Écran</h1>
+  <p class="sub">L'écran de ton téléphone sur ta tablette, en direct, sans compte. Les deux appareils doivent être sur le même Wi-Fi pour une image fluide.</p>
+  <button class="role" id="btnReceive">
+    <strong>📺 Recevoir sur la tablette</strong>
+    <span>À ouvrir sur la tablette. Un code à 6 chiffres s'affiche, l'écran du téléphone arrive en plein écran.</span>
+  </button>
+  <button class="role" id="btnSend">
+    <strong>📱 Envoyer depuis le téléphone</strong>
+    <span>À ouvrir sur le téléphone. Tu tapes le code de la tablette et tu partages ton écran.</span>
+  </button>
+  <div class="note">
+    <strong>Écran éteint, en toute honnêteté :</strong> un site ne peut pas capturer l'écran d'un téléphone éteint, Android arrête la capture dès que l'écran s'éteint. Le contournement intégré : une fois le cast lancé, le bouton « Écran noir » recouvre le téléphone d'un voile noir et le garde éveillé sans rien afficher. Pour un vrai écran éteint, il faudrait une app native type scrcpy sur PC, pas un site.
+  </div>
+</main>
+
+<!-- Réception (tablette) -->
+<section class="panel" id="panelReceive">
+  <div class="topbar">
+    <button class="back" id="backReceive" aria-label="Retour">‹</button>
+    <h2>Recevoir sur la tablette</h2>
+  </div>
+  <div class="status"><span class="dot wait" id="dotReceive"></span><span id="statusReceive">Préparation du code…</span></div>
+  <div id="codeBox">
+    <div class="lbl">Code à taper sur le téléphone</div>
+    <div id="bigCode">······</div>
+    <div class="hint">Ouvre cette même page sur ton téléphone, choisis « Envoyer », puis tape ce code.</div>
+  </div>
+  <div id="stage">
+    <video id="remote" autoplay playsinline></video>
+    <div id="stageEmpty">En attente de l'écran du téléphone…</div>
+  </div>
+  <div class="row">
+    <button class="btn" id="btnFullscreen">Plein écran</button>
+    <button class="btn ghost" id="btnNewCode">Nouveau code</button>
+  </div>
+</section>
+
+<!-- Envoi (téléphone) -->
+<section class="panel" id="panelSend">
+  <div class="topbar">
+    <button class="back" id="backSend" aria-label="Retour">‹</button>
+    <h2>Envoyer depuis le téléphone</h2>
+  </div>
+  <div class="status"><span class="dot" id="dotSend"></span><span id="statusSend">Tape le code affiché sur la tablette.</span></div>
+  <p class="field-lbl">Code de la tablette</p>
+  <input id="codeInput" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" aria-label="Code de la tablette">
+  <div class="row">
+    <button class="btn" id="btnStart">Partager mon écran</button>
+  </div>
+  <div id="localWrap"><video id="local" autoplay playsinline muted></video></div>
+  <div class="row" id="sendActions" style="display:none">
+    <button class="btn black-btn" id="btnVeil">🌑 Écran noir</button>
+    <button class="btn ghost" id="btnStop">Arrêter</button>
+  </div>
+  <div class="note" style="margin-top:18px">
+    <strong>Écran noir :</strong> le téléphone reste allumé mais n'affiche rien, comme éteint, et le cast continue. Touche l'écran pour ressortir. Ne verrouille pas le téléphone, Android couperait le partage.
+  </div>
+</section>
+
+<!-- Voile noir -->
+<div id="veil" role="button" aria-label="Toucher pour ressortir du mode écran noir">
+  <div class="veil-hint">Cast en cours<br>toucher pour ressortir</div>
+</div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const PREFIX = "lou-cast-ecran-";
+
+let peer = null;        // PeerJS, un seul à la fois selon le rôle
+let call = null;        // appel WebRTC en cours
+let localStream = null; // flux d'écran du téléphone
+let wakeLock = null;
+let role = null;
+
+function setStatus(which, text, state) {
+  $("status" + which).textContent = text;
+  $("dot" + which).className = "dot" + (state ? " " + state : "");
+}
+function show(id) {
+  $("home").style.display = id === "home" ? "flex" : "none";
+  $("panelReceive").classList.toggle("on", id === "receive");
+  $("panelSend").classList.toggle("on", id === "send");
+}
+function cleanup() {
+  if (call) { try { call.close(); } catch (e) {} call = null; }
+  if (localStream) { localStream.getTracks().forEach(t => t.stop()); localStream = null; }
+  if (peer) { try { peer.destroy(); } catch (e) {} peer = null; }
+  releaseWakeLock();
+  $("veil").classList.remove("on");
+}
+async function requestWakeLock() {
+  try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
+}
+function releaseWakeLock() {
+  if (wakeLock) { try { wakeLock.release(); } catch (e) {} wakeLock = null; }
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && role === "send" && localStream) requestWakeLock();
+});
+
+/* ================= Réception (tablette) ================= */
+function startReceiver() {
+  cleanup();
+  role = "receive";
+  show("receive");
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  $("bigCode").textContent = code;
+  $("stageEmpty").style.display = "flex";
+  $("stageEmpty").textContent = "En attente de l'écran du téléphone…";
+  setStatus("Receive", "Création du code…", "wait");
+  if (typeof Peer === "undefined") {
+    setStatus("Receive", "La bibliothèque de connexion n'a pas chargé. Vérifie ta connexion internet puis recharge la page.", "err");
+    return;
+  }
+  peer = new Peer(PREFIX + code, { debug: 0 });
+  peer.on("open", () => setStatus("Receive", "Prêt. Tape le code " + code + " sur le téléphone.", "wait"));
+  peer.on("call", incoming => {
+    if (call) { try { call.close(); } catch (e) {} }
+    call = incoming;
+    setStatus("Receive", "Le téléphone se connecte…", "wait");
+    call.answer();
+    call.on("stream", stream => {
+      $("remote").srcObject = stream;
+      $("stageEmpty").style.display = "none";
+      setStatus("Receive", "En direct : tu vois l'écran du téléphone.", "ok");
+      $("remote").play().catch(() => {});
+    });
+    call.on("close", () => {
+      $("remote").srcObject = null;
+      $("stageEmpty").style.display = "flex";
+      $("stageEmpty").textContent = "Le téléphone a arrêté le partage. Il peut relancer avec le même code.";
+      setStatus("Receive", "Partage arrêté. En attente d'une nouvelle connexion avec le code " + code + ".", "wait");
+      call = null;
+    });
+    call.on("error", () => setStatus("Receive", "La connexion a eu un souci. Relance le partage depuis le téléphone.", "err"));
+  });
+  peer.on("disconnected", () => {
+    setStatus("Receive", "Connexion au service perdue, reconnexion…", "wait");
+    if (peer && !peer.destroyed) peer.reconnect();
+  });
+  peer.on("error", err => {
+    if (err.type === "unavailable-id") { startReceiver(); return; } // code déjà pris, on en tire un autre
+    setStatus("Receive", "Erreur de connexion (" + err.type + "). Vérifie le Wi-Fi puis touche « Nouveau code ».", "err");
+  });
+}
+
+/* ================= Envoi (téléphone) ================= */
+function startSender() {
+  cleanup();
+  role = "send";
+  show("send");
+  $("sendActions").style.display = "none";
+  $("localWrap").classList.remove("on");
+  $("btnStart").disabled = false;
+  setStatus("Send", "Tape le code affiché sur la tablette.");
+  setTimeout(() => $("codeInput").focus(), 300);
+}
+
+async function startCast() {
+  const code = $("codeInput").value.replace(/\D/g, "");
+  if (code.length !== 6) {
+    setStatus("Send", "Le code fait 6 chiffres, comme celui affiché sur la tablette.", "err");
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+    setStatus("Send", "Ce navigateur ne sait pas partager l'écran. Essaie avec Chrome sur le téléphone.", "err");
+    return;
+  }
+  if (typeof Peer === "undefined") {
+    setStatus("Send", "La bibliothèque de connexion n'a pas chargé. Vérifie ta connexion internet puis recharge la page.", "err");
+    return;
+  }
+  $("btnStart").disabled = true;
+  setStatus("Send", "Choisis « Tout l'écran » dans la fenêtre Android…", "wait");
+  try {
+    localStream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 30, max: 60 } },
+      audio: true
+    });
+  } catch (e) {
+    $("btnStart").disabled = false;
+    setStatus("Send", "Partage refusé ou annulé. Retouche « Partager mon écran » et accepte.", "err");
+    return;
+  }
+  $("local").srcObject = localStream;
+  $("localWrap").classList.add("on");
+  localStream.getVideoTracks()[0].addEventListener("ended", stopCast);
+
+  setStatus("Send", "Connexion à la tablette (code " + code + ")…", "wait");
+  peer = new Peer({ debug: 0 });
+  peer.on("open", () => {
+    call = peer.call(PREFIX + code, localStream);
+    if (!call) {
+      setStatus("Send", "Impossible d'appeler la tablette. Vérifie le code.", "err");
+      $("btnStart").disabled = false;
+      return;
+    }
+    let answered = false;
+    call.on("stream", () => {}); // la tablette n'envoie rien, mais l'événement confirme le lien
+    call.on("iceStateChanged", state => {
+      if (state === "connected" || state === "completed") {
+        answered = true;
+        setStatus("Send", "En direct sur la tablette. Tu peux passer en écran noir.", "ok");
+        $("sendActions").style.display = "flex";
+        requestWakeLock();
+      } else if (state === "disconnected" || state === "failed") {
+        setStatus("Send", "Lien coupé avec la tablette. Vérifie que les deux sont sur le même Wi-Fi, puis relance.", "err");
+        $("btnStart").disabled = false;
+      }
+    });
+    call.on("close", () => {
+      if (answered) setStatus("Send", "La tablette a fermé la réception.", "err");
+      $("sendActions").style.display = "none";
+      $("btnStart").disabled = false;
+    });
+    call.on("error", () => {
+      setStatus("Send", "Erreur pendant la connexion. Vérifie le code et le Wi-Fi, puis réessaie.", "err");
+      $("btnStart").disabled = false;
+    });
+    setTimeout(() => {
+      if (!answered && call) {
+        setStatus("Send", "La tablette ne répond pas. Vérifie le code, et que la page « Recevoir » est bien ouverte dessus.", "err");
+        $("btnStart").disabled = false;
+      }
+    }, 15000);
+  });
+  peer.on("disconnected", () => { if (peer && !peer.destroyed) peer.reconnect(); });
+  peer.on("error", err => {
+    $("btnStart").disabled = false;
+    if (err.type === "peer-unavailable") {
+      setStatus("Send", "Aucune tablette avec ce code. Vérifie les 6 chiffres affichés sur la tablette.", "err");
+    } else {
+      setStatus("Send", "Erreur de connexion (" + err.type + "). Vérifie le Wi-Fi puis réessaie.", "err");
+    }
+  });
+}
+
+function stopCast() {
+  cleanup();
+  $("sendActions").style.display = "none";
+  $("localWrap").classList.remove("on");
+  $("local").srcObject = null;
+  $("btnStart").disabled = false;
+  setStatus("Send", "Partage arrêté. Tu peux relancer quand tu veux.");
+}
+
+/* ================= Boutons ================= */
+$("btnReceive").addEventListener("click", startReceiver);
+$("btnSend").addEventListener("click", startSender);
+$("backReceive").addEventListener("click", () => { cleanup(); role = null; show("home"); });
+$("backSend").addEventListener("click", () => { cleanup(); role = null; show("home"); });
+$("btnNewCode").addEventListener("click", startReceiver);
+$("btnStart").addEventListener("click", startCast);
+$("btnStop").addEventListener("click", stopCast);
+$("codeInput").addEventListener("input", e => {
+  e.target.value = e.target.value.replace(/\D/g, "").slice(0, 6);
+});
+$("btnFullscreen").addEventListener("click", () => {
+  const stage = $("stage");
+  if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
+  const target = $("remote").srcObject ? $("remote") : stage;
+  if (target.requestFullscreen) target.requestFullscreen().catch(() => {});
+});
+$("btnVeil").addEventListener("click", () => {
+  $("veil").classList.add("on");
+  requestWakeLock();
+});
+$("veil").addEventListener("click", () => $("veil").classList.remove("on"));
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+}
+</script>
+</body>
+</html>
