@@ -1,5 +1,5 @@
 "use strict";
-const CACHE = "cast-ecran-v1";
+const CACHE = "cast-ecran-v2";
 const ASSETS = ["./", "index.html", "manifest.webmanifest", "icon.svg"];
 
 self.addEventListener("install", event => {
@@ -17,7 +17,7 @@ self.addEventListener("activate", event => {
 });
 
 // Réseau d'abord pour la page (jamais d'ancienne version collée),
-// cache en secours hors ligne. PeerJS (CDN) n'est pas mis en cache.
+// cache en secours hors ligne. MQTT.js (CDN) n'est pas mis en cache.
 self.addEventListener("fetch", event => {
   const url = new URL(event.request.url);
   if (event.request.method !== "GET" || url.origin !== self.location.origin) return;

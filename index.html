@@ -92,10 +92,10 @@
   </button>
   <button class="role" id="btnSend">
     <strong>📱 Envoyer depuis le téléphone</strong>
-    <span>À ouvrir sur le téléphone. Tu tapes le code de la tablette et tu partages ton écran.</span>
+    <span>Sur téléphone, utilise l'APK Cast Écran : Chrome mobile ne sait pas partager l'écran depuis un site.</span>
   </button>
   <div class="note">
-    <strong>Écran éteint, en toute honnêteté :</strong> un site ne peut pas capturer l'écran d'un téléphone éteint, Android arrête la capture dès que l'écran s'éteint. Le contournement intégré : une fois le cast lancé, le bouton « Écran noir » recouvre le téléphone d'un voile noir et le garde éveillé sans rien afficher. Pour un vrai écran éteint, il faudrait une app native type scrcpy sur PC, pas un site.
+    <strong>Pourquoi un APK sur le téléphone :</strong> Chrome mobile ne sait pas partager l'écran depuis un site, c'est une limite d'Android. L'APK Cast Écran fait l'envoi en natif, la tablette reste sur ce site. Et pour l'écran éteint : impossible même en natif sans root, Android coupe la capture. Le contournement : le bouton « Écran noir » de l'APK, voile noir plein écran, téléphone éveillé sans rien afficher.
   </div>
 </main>
 
@@ -109,7 +109,7 @@
   <div id="codeBox">
     <div class="lbl">Code à taper sur le téléphone</div>
     <div id="bigCode">······</div>
-    <div class="hint">Ouvre cette même page sur ton téléphone, choisis « Envoyer », puis tape ce code.</div>
+    <div class="hint">Ouvre l'APK Cast Écran sur ton téléphone, puis tape ce code.</div>
   </div>
   <div id="stage">
     <video id="remote" autoplay playsinline></video>
@@ -121,239 +121,169 @@
   </div>
 </section>
 
-<!-- Envoi (téléphone) -->
+<!-- Envoi (téléphone) : APK natif -->
 <section class="panel" id="panelSend">
   <div class="topbar">
     <button class="back" id="backSend" aria-label="Retour">‹</button>
     <h2>Envoyer depuis le téléphone</h2>
   </div>
-  <div class="status"><span class="dot" id="dotSend"></span><span id="statusSend">Tape le code affiché sur la tablette.</span></div>
-  <p class="field-lbl">Code de la tablette</p>
-  <input id="codeInput" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" aria-label="Code de la tablette">
+  <div class="status"><span class="dot wait"></span><span>Sur téléphone, utilise l'APK Cast Écran. Chrome mobile ne sait pas partager l'écran depuis un site, c'est une limite d'Android, pas de cette page.</span></div>
   <div class="row">
-    <button class="btn" id="btnStart">Partager mon écran</button>
-  </div>
-  <div id="localWrap"><video id="local" autoplay playsinline muted></video></div>
-  <div class="row" id="sendActions" style="display:none">
-    <button class="btn black-btn" id="btnVeil">🌑 Écran noir</button>
-    <button class="btn ghost" id="btnStop">Arrêter</button>
+    <a class="btn" id="btnApk" href="https://github.com/louskyfly/cast-ecran/releases/download/apk-latest/cast-ecran.apk" style="text-align:center;text-decoration:none">Télécharger l'APK Cast Écran</a>
   </div>
   <div class="note" style="margin-top:18px">
-    <strong>Écran noir :</strong> le téléphone reste allumé mais n'affiche rien, comme éteint, et le cast continue. Touche l'écran pour ressortir. Ne verrouille pas le téléphone, Android couperait le partage.
+    <strong>Comment ça marche :</strong> installe l'APK sur ton téléphone (autorise l'installation depuis ton navigateur quand Android le demande), ouvre-le, tape le code à 6 chiffres affiché sur la tablette, touche « Partager mon écran » et accepte. Ton écran arrive ici, sur la tablette. Bouton « Écran noir » dans l'APK pour ne rien afficher sur le téléphone pendant le cast.
   </div>
 </section>
 
-<!-- Voile noir -->
-<div id="veil" role="button" aria-label="Toucher pour ressortir du mode écran noir">
-  <div class="veil-hint">Cast en cours<br>toucher pour ressortir</div>
 </div>
 
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const PREFIX = "lou-cast-ecran-";
+const BROKER = "wss://broker.emqx.io:8084/mqtt";
 
-let peer = null;        // PeerJS, un seul à la fois selon le rôle
-let call = null;        // appel WebRTC en cours
-let localStream = null; // flux d'écran du téléphone
-let wakeLock = null;
-let role = null;
+let mqttClient = null;
+let pc = null;
+let currentCode = null;
+let remoteSet = false;
+let pendingCandidates = [];
 
-function setStatus(which, text, state) {
-  $("status" + which).textContent = text;
-  $("dot" + which).className = "dot" + (state ? " " + state : "");
+function setStatus(text, state) {
+  $("statusReceive").textContent = text;
+  $("dotReceive").className = "dot" + (state ? " " + state : "");
 }
 function show(id) {
   $("home").style.display = id === "home" ? "flex" : "none";
   $("panelReceive").classList.toggle("on", id === "receive");
   $("panelSend").classList.toggle("on", id === "send");
 }
-function cleanup() {
-  if (call) { try { call.close(); } catch (e) {} call = null; }
-  if (localStream) { localStream.getTracks().forEach(t => t.stop()); localStream = null; }
-  if (peer) { try { peer.destroy(); } catch (e) {} peer = null; }
-  releaseWakeLock();
-  $("veil").classList.remove("on");
+function cleanupReceiver() {
+  if (pc) { try { pc.close(); } catch (e) {} pc = null; }
+  if (mqttClient) { try { mqttClient.end(true); } catch (e) {} mqttClient = null; }
+  remoteSet = false;
+  pendingCandidates = [];
+  $("remote").srcObject = null;
 }
-async function requestWakeLock() {
-  try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
+function topic(code, dir) { return "lou-cast-ecran/" + code + "/" + dir; }
+function publish(msg) {
+  if (mqttClient && mqttClient.connected && currentCode) {
+    mqttClient.publish(topic(currentCode, "to-phone"), JSON.stringify(msg), { qos: 0 });
+  }
 }
-function releaseWakeLock() {
-  if (wakeLock) { try { wakeLock.release(); } catch (e) {} wakeLock = null; }
-}
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && role === "send" && localStream) requestWakeLock();
-});
 
 /* ================= Réception (tablette) ================= */
 function startReceiver() {
-  cleanup();
-  role = "receive";
+  cleanupReceiver();
   show("receive");
-  const code = String(Math.floor(100000 + Math.random() * 900000));
-  $("bigCode").textContent = code;
+  currentCode = String(Math.floor(100000 + Math.random() * 900000));
+  $("bigCode").textContent = currentCode;
   $("stageEmpty").style.display = "flex";
   $("stageEmpty").textContent = "En attente de l'écran du téléphone…";
-  setStatus("Receive", "Création du code…", "wait");
-  if (typeof Peer === "undefined") {
-    setStatus("Receive", "La bibliothèque de connexion n'a pas chargé. Vérifie ta connexion internet puis recharge la page.", "err");
+  setStatus("Création du code…", "wait");
+  if (typeof mqtt === "undefined") {
+    setStatus("La bibliothèque de connexion n'a pas chargé. Vérifie ta connexion internet puis recharge la page.", "err");
     return;
   }
-  peer = new Peer(PREFIX + code, { debug: 0 });
-  peer.on("open", () => setStatus("Receive", "Prêt. Tape le code " + code + " sur le téléphone.", "wait"));
-  peer.on("call", incoming => {
-    if (call) { try { call.close(); } catch (e) {} }
-    call = incoming;
-    setStatus("Receive", "Le téléphone se connecte…", "wait");
-    call.answer();
-    call.on("stream", stream => {
-      $("remote").srcObject = stream;
+  mqttClient = mqtt.connect(BROKER, {
+    clientId: "lou-cast-tablet-" + Math.random().toString(36).slice(2, 10),
+    clean: true,
+    connectTimeout: 15000,
+    reconnectPeriod: 3000
+  });
+  mqttClient.on("connect", () => {
+    mqttClient.subscribe(topic(currentCode, "to-tablet"), { qos: 0 });
+    setStatus("Prêt. Tape le code " + currentCode + " dans l'APK Cast Écran sur ton téléphone.", "wait");
+  });
+  mqttClient.on("message", (t, payload) => {
+    let msg;
+    try { msg = JSON.parse(payload.toString()); } catch (e) { return; }
+    handleSignal(msg);
+  });
+  mqttClient.on("reconnect", () => setStatus("Connexion au service perdue, reconnexion…", "wait"));
+  mqttClient.on("error", () => setStatus("Erreur de connexion au service de signalisation. Vérifie le Wi-Fi puis touche « Nouveau code ».", "err"));
+}
+
+async function handleSignal(msg) {
+  if (msg.type === "offer") {
+    if (pc) { try { pc.close(); } catch (e) {} }
+    remoteSet = false;
+    pendingCandidates = [];
+    pc = new RTCPeerConnection({
+      iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+    });
+    pc.ontrack = ev => {
+      $("remote").srcObject = ev.streams[0];
       $("stageEmpty").style.display = "none";
-      setStatus("Receive", "En direct : tu vois l'écran du téléphone.", "ok");
+      setStatus("En direct : tu vois l'écran du téléphone.", "ok");
       $("remote").play().catch(() => {});
-    });
-    call.on("close", () => {
-      $("remote").srcObject = null;
-      $("stageEmpty").style.display = "flex";
-      $("stageEmpty").textContent = "Le téléphone a arrêté le partage. Il peut relancer avec le même code.";
-      setStatus("Receive", "Partage arrêté. En attente d'une nouvelle connexion avec le code " + code + ".", "wait");
-      call = null;
-    });
-    call.on("error", () => setStatus("Receive", "La connexion a eu un souci. Relance le partage depuis le téléphone.", "err"));
-  });
-  peer.on("disconnected", () => {
-    setStatus("Receive", "Connexion au service perdue, reconnexion…", "wait");
-    if (peer && !peer.destroyed) peer.reconnect();
-  });
-  peer.on("error", err => {
-    if (err.type === "unavailable-id") { startReceiver(); return; } // code déjà pris, on en tire un autre
-    setStatus("Receive", "Erreur de connexion (" + err.type + "). Vérifie le Wi-Fi puis touche « Nouveau code ».", "err");
-  });
-}
-
-/* ================= Envoi (téléphone) ================= */
-function startSender() {
-  cleanup();
-  role = "send";
-  show("send");
-  $("sendActions").style.display = "none";
-  $("localWrap").classList.remove("on");
-  $("btnStart").disabled = false;
-  setStatus("Send", "Tape le code affiché sur la tablette.");
-  setTimeout(() => $("codeInput").focus(), 300);
-}
-
-async function startCast() {
-  const code = $("codeInput").value.replace(/\D/g, "");
-  if (code.length !== 6) {
-    setStatus("Send", "Le code fait 6 chiffres, comme celui affiché sur la tablette.", "err");
-    return;
-  }
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-    setStatus("Send", "Ce navigateur ne sait pas partager l'écran. Essaie avec Chrome sur le téléphone.", "err");
-    return;
-  }
-  if (typeof Peer === "undefined") {
-    setStatus("Send", "La bibliothèque de connexion n'a pas chargé. Vérifie ta connexion internet puis recharge la page.", "err");
-    return;
-  }
-  $("btnStart").disabled = true;
-  setStatus("Send", "Choisis « Tout l'écran » dans la fenêtre Android…", "wait");
-  try {
-    localStream = await navigator.mediaDevices.getDisplayMedia({
-      video: { frameRate: { ideal: 30, max: 60 } },
-      audio: true
-    });
-  } catch (e) {
-    $("btnStart").disabled = false;
-    setStatus("Send", "Partage refusé ou annulé. Retouche « Partager mon écran » et accepte.", "err");
-    return;
-  }
-  $("local").srcObject = localStream;
-  $("localWrap").classList.add("on");
-  localStream.getVideoTracks()[0].addEventListener("ended", stopCast);
-
-  setStatus("Send", "Connexion à la tablette (code " + code + ")…", "wait");
-  peer = new Peer({ debug: 0 });
-  peer.on("open", () => {
-    call = peer.call(PREFIX + code, localStream);
-    if (!call) {
-      setStatus("Send", "Impossible d'appeler la tablette. Vérifie le code.", "err");
-      $("btnStart").disabled = false;
-      return;
+    };
+    pc.onicecandidate = ev => {
+      if (ev.candidate) {
+        publish({
+          type: "ice",
+          candidate: ev.candidate.candidate,
+          sdpMid: ev.candidate.sdpMid,
+          sdpMLineIndex: ev.candidate.sdpMLineIndex
+        });
+      }
+    };
+    pc.oniceconnectionstatechange = () => {
+      if (!pc) return;
+      const st = pc.iceConnectionState;
+      if (st === "disconnected" || st === "failed" || st === "closed") {
+        $("remote").srcObject = null;
+        $("stageEmpty").style.display = "flex";
+        $("stageEmpty").textContent = "Le téléphone a arrêté le partage. Il peut relancer avec le même code.";
+        setStatus("Partage arrêté. En attente d'une nouvelle connexion avec le code " + currentCode + ".", "wait");
+      }
+    };
+    setStatus("Le téléphone se connecte…", "wait");
+    try {
+      await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp });
+      remoteSet = true;
+      for (const c of pendingCandidates) {
+        try { await pc.addIceCandidate(c); } catch (e) {}
+      }
+      pendingCandidates = [];
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      publish({ type: "answer", sdp: answer.sdp });
+    } catch (e) {
+      setStatus("La connexion a échoué. Relance le partage depuis l'APK du téléphone.", "err");
     }
-    let answered = false;
-    call.on("stream", () => {}); // la tablette n'envoie rien, mais l'événement confirme le lien
-    call.on("iceStateChanged", state => {
-      if (state === "connected" || state === "completed") {
-        answered = true;
-        setStatus("Send", "En direct sur la tablette. Tu peux passer en écran noir.", "ok");
-        $("sendActions").style.display = "flex";
-        requestWakeLock();
-      } else if (state === "disconnected" || state === "failed") {
-        setStatus("Send", "Lien coupé avec la tablette. Vérifie que les deux sont sur le même Wi-Fi, puis relance.", "err");
-        $("btnStart").disabled = false;
-      }
-    });
-    call.on("close", () => {
-      if (answered) setStatus("Send", "La tablette a fermé la réception.", "err");
-      $("sendActions").style.display = "none";
-      $("btnStart").disabled = false;
-    });
-    call.on("error", () => {
-      setStatus("Send", "Erreur pendant la connexion. Vérifie le code et le Wi-Fi, puis réessaie.", "err");
-      $("btnStart").disabled = false;
-    });
-    setTimeout(() => {
-      if (!answered && call) {
-        setStatus("Send", "La tablette ne répond pas. Vérifie le code, et que la page « Recevoir » est bien ouverte dessus.", "err");
-        $("btnStart").disabled = false;
-      }
-    }, 15000);
-  });
-  peer.on("disconnected", () => { if (peer && !peer.destroyed) peer.reconnect(); });
-  peer.on("error", err => {
-    $("btnStart").disabled = false;
-    if (err.type === "peer-unavailable") {
-      setStatus("Send", "Aucune tablette avec ce code. Vérifie les 6 chiffres affichés sur la tablette.", "err");
+  } else if (msg.type === "ice") {
+    const candidate = {
+      candidate: msg.candidate,
+      sdpMid: msg.sdpMid,
+      sdpMLineIndex: msg.sdpMLineIndex
+    };
+    if (pc && remoteSet) {
+      try { await pc.addIceCandidate(candidate); } catch (e) {}
     } else {
-      setStatus("Send", "Erreur de connexion (" + err.type + "). Vérifie le Wi-Fi puis réessaie.", "err");
+      pendingCandidates.push(candidate);
     }
-  });
-}
-
-function stopCast() {
-  cleanup();
-  $("sendActions").style.display = "none";
-  $("localWrap").classList.remove("on");
-  $("local").srcObject = null;
-  $("btnStart").disabled = false;
-  setStatus("Send", "Partage arrêté. Tu peux relancer quand tu veux.");
+  } else if (msg.type === "bye") {
+    $("remote").srcObject = null;
+    $("stageEmpty").style.display = "flex";
+    $("stageEmpty").textContent = "Le téléphone a arrêté le partage. Il peut relancer avec le même code.";
+    setStatus("Partage arrêté. En attente d'une nouvelle connexion avec le code " + currentCode + ".", "wait");
+  }
 }
 
 /* ================= Boutons ================= */
 $("btnReceive").addEventListener("click", startReceiver);
-$("btnSend").addEventListener("click", startSender);
-$("backReceive").addEventListener("click", () => { cleanup(); role = null; show("home"); });
-$("backSend").addEventListener("click", () => { cleanup(); role = null; show("home"); });
+$("btnSend").addEventListener("click", () => { cleanupReceiver(); show("send"); });
+$("backReceive").addEventListener("click", () => { cleanupReceiver(); show("home"); });
+$("backSend").addEventListener("click", () => show("home"));
 $("btnNewCode").addEventListener("click", startReceiver);
-$("btnStart").addEventListener("click", startCast);
-$("btnStop").addEventListener("click", stopCast);
-$("codeInput").addEventListener("input", e => {
-  e.target.value = e.target.value.replace(/\D/g, "").slice(0, 6);
-});
 $("btnFullscreen").addEventListener("click", () => {
   const stage = $("stage");
   if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
   const target = $("remote").srcObject ? $("remote") : stage;
   if (target.requestFullscreen) target.requestFullscreen().catch(() => {});
 });
-$("btnVeil").addEventListener("click", () => {
-  $("veil").classList.add("on");
-  requestWakeLock();
-});
-$("veil").addEventListener("click", () => $("veil").classList.remove("on"));
 
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));

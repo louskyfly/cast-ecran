@@ -1,0 +1,420 @@
+package io.github.louskyfly.castecran;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.media.projection.MediaProjection;
+import android.os.Build;
+import android.os.IBinder;
+import android.os.PowerManager;
+import android.util.DisplayMetrics;
+import android.view.WindowManager;
+
+import org.eclipse.paho.client.mqttv3.IMqttActionListener;
+import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken;
+import org.eclipse.paho.client.mqttv3.IMqttToken;
+import org.eclipse.paho.client.mqttv3.MqttAsyncClient;
+import org.eclipse.paho.client.mqttv3.MqttCallback;
+import org.eclipse.paho.client.mqttv3.MqttConnectOptions;
+import org.eclipse.paho.client.mqttv3.MqttMessage;
+import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence;
+import org.json.JSONObject;
+import org.webrtc.DataChannel;
+import org.webrtc.DefaultVideoDecoderFactory;
+import org.webrtc.DefaultVideoEncoderFactory;
+import org.webrtc.EglBase;
+import org.webrtc.IceCandidate;
+import org.webrtc.MediaConstraints;
+import org.webrtc.MediaStream;
+import org.webrtc.PeerConnection;
+import org.webrtc.PeerConnectionFactory;
+import org.webrtc.RtpReceiver;
+import org.webrtc.ScreenCapturerAndroid;
+import org.webrtc.SdpObserver;
+import org.webrtc.SessionDescription;
+import org.webrtc.SurfaceTextureHelper;
+import org.webrtc.VideoSource;
+import org.webrtc.VideoTrack;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * Service au premier plan (type mediaProjection) : capture l'écran via
+ * MediaProjection + ScreenCapturerAndroid, l'envoie en WebRTC vers la
+ * tablette. Signalisation (offer/answer/ICE) par MQTT public gratuit :
+ *   lou-cast-ecran/<code>/to-tablet   (téléphone -> tablette)
+ *   lou-cast-ecran/<code>/to-phone    (tablette -> téléphone)
+ */
+public class CastService extends Service {
+
+    public static final String EXTRA_CODE = "code";
+    public static final String EXTRA_RESULT_CODE = "resultCode";
+    public static final String EXTRA_DATA = "data";
+
+    private static final String BROKER = "wss://broker.emqx.io:8084/mqtt";
+    private static final int NOTIFICATION_ID = 42;
+    private static final String CHANNEL_ID = "cast-ecran";
+
+    public interface StatusListener {
+        void onStatus(String text);
+    }
+
+    private static volatile StatusListener statusListener;
+
+    public static void setStatusListener(StatusListener listener) {
+        statusListener = listener;
+    }
+
+    private String code;
+    private String topicToTablet;
+    private String topicToPhone;
+
+    private EglBase eglBase;
+    private PeerConnectionFactory factory;
+    private VideoSource videoSource;
+    private ScreenCapturerAndroid capturer;
+    private SurfaceTextureHelper surfaceHelper;
+    private PeerConnection peerConnection;
+    private MqttAsyncClient mqtt;
+    private PowerManager.WakeLock wakeLock;
+    private boolean started = false;
+    private static boolean factoryInitialized = false;
+    private boolean remoteSet = false;
+    private final List<IceCandidate> pendingCandidates = new ArrayList<>();
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        // Android 14+ : le service au premier plan de type mediaProjection
+        // doit démarrer AVANT de créer la MediaProjection.
+        startForegroundWithNotification();
+        if (started) return START_NOT_STICKY;
+        started = true;
+
+        code = intent != null ? intent.getStringExtra(EXTRA_CODE) : null;
+        int resultCode = intent != null ? intent.getIntExtra(EXTRA_RESULT_CODE, 0) : 0;
+        Intent data = intent != null ? intent.getParcelableExtra(EXTRA_DATA) : null;
+        if (code == null || code.length() != 6 || data == null) {
+            report("Code manquant. Rouvre l'app et recommence.");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        topicToTablet = "lou-cast-ecran/" + code + "/to-tablet";
+        topicToPhone = "lou-cast-ecran/" + code + "/to-phone";
+
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CastEcran:cast");
+            wakeLock.acquire(4 * 60 * 60 * 1000L);
+        } catch (Exception ignored) {
+        }
+
+        try {
+            setupWebRtc(data);
+            connectMqtt();
+        } catch (Exception e) {
+            report("Impossible de démarrer la capture : " + e.getMessage());
+            stopSelf();
+        }
+        return START_NOT_STICKY;
+    }
+
+    private void startForegroundWithNotification() {
+        NotificationManager nm =
+                (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationChannel channel = new NotificationChannel(
+                    CHANNEL_ID, "Cast Écran", NotificationManager.IMPORTANCE_LOW);
+            nm.createNotificationChannel(channel);
+        }
+        Intent open = new Intent(this, MainActivity.class);
+        PendingIntent pending = PendingIntent.getActivity(
+                this, 0, open, PendingIntent.FLAG_IMMUTABLE);
+        Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(this, CHANNEL_ID)
+                : new Notification.Builder(this);
+        Notification notification = builder
+                .setContentTitle("Cast Écran en cours")
+                .setContentText("Ton écran est envoyé vers la tablette.")
+                .setSmallIcon(android.R.drawable.ic_menu_share)
+                .setContentIntent(pending)
+                .setOngoing(true)
+                .build();
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIFICATION_ID, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+        } else {
+            startForeground(NOTIFICATION_ID, notification);
+        }
+    }
+
+    private void setupWebRtc(Intent projectionData) {
+        if (!factoryInitialized) {
+            PeerConnectionFactory.initialize(
+                    PeerConnectionFactory.InitializationOptions.builder(this)
+                            .createInitializationOptions());
+            factoryInitialized = true;
+        }
+        eglBase = EglBase.create();
+        factory = PeerConnectionFactory.builder()
+                .setVideoEncoderFactory(new DefaultVideoEncoderFactory(
+                        eglBase.getEglBaseContext(), true, true))
+                .setVideoDecoderFactory(new DefaultVideoDecoderFactory(
+                        eglBase.getEglBaseContext()))
+                .createPeerConnectionFactory();
+
+        videoSource = factory.createVideoSource(true);
+        capturer = new ScreenCapturerAndroid(projectionData, new MediaProjection.Callback() {
+            @Override
+            public void onStop() {
+                report("Android a arrêté la capture. Relance le partage depuis l'app.");
+                stopSelf();
+            }
+        });
+        surfaceHelper = SurfaceTextureHelper.create(
+                "CaptureThread", eglBase.getEglBaseContext());
+        capturer.initialize(surfaceHelper, this, videoSource.getCapturerObserver());
+
+        DisplayMetrics metrics = new DisplayMetrics();
+        WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+        wm.getDefaultDisplay().getRealMetrics(metrics);
+        int width = metrics.widthPixels;
+        int height = metrics.heightPixels;
+        int maxWidth = 1280;
+        if (width > maxWidth) {
+            height = Math.round(height * (maxWidth / (float) width));
+            width = maxWidth;
+        }
+        width -= width % 2;
+        height -= height % 2;
+        capturer.startCapture(width, height, 30);
+
+        VideoTrack videoTrack = factory.createVideoTrack("screen", videoSource);
+
+        List<PeerConnection.IceServer> iceServers = new ArrayList<>();
+        iceServers.add(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302")
+                .createIceServer());
+        PeerConnection.RTCConfiguration config =
+                new PeerConnection.RTCConfiguration(iceServers);
+        config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
+
+        peerConnection = factory.createPeerConnection(config, new PeerConnection.Observer() {
+            @Override public void onSignalingChange(PeerConnection.SignalingState state) {}
+            @Override public void onIceConnectionReceivingChange(boolean receiving) {}
+            @Override public void onIceGatheringChange(PeerConnection.IceGatheringState state) {}
+            @Override public void onAddStream(MediaStream stream) {}
+            @Override public void onRemoveStream(MediaStream stream) {}
+            @Override public void onDataChannel(DataChannel channel) {}
+            @Override public void onRenegotiationNeeded() {}
+            @Override public void onAddTrack(RtpReceiver receiver, MediaStream[] streams) {}
+            @Override public void onIceCandidatesRemoved(IceCandidate[] candidates) {}
+
+            @Override
+            public void onIceConnectionChange(PeerConnection.IceConnectionState state) {
+                if (state == PeerConnection.IceConnectionState.CONNECTED
+                        || state == PeerConnection.IceConnectionState.COMPLETED) {
+                    report("En direct sur la tablette. Tu peux passer en écran noir.");
+                } else if (state == PeerConnection.IceConnectionState.DISCONNECTED
+                        || state == PeerConnection.IceConnectionState.FAILED) {
+                    report("Lien coupé avec la tablette. Vérifie que les deux appareils "
+                            + "sont sur le même Wi-Fi, puis relance.");
+                }
+            }
+
+            @Override
+            public void onIceCandidate(IceCandidate candidate) {
+                try {
+                    JSONObject msg = new JSONObject();
+                    msg.put("type", "ice");
+                    msg.put("candidate", candidate.sdp);
+                    msg.put("sdpMid", candidate.sdpMid);
+                    msg.put("sdpMLineIndex", candidate.sdpMLineIndex);
+                    publish(msg);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+        List<String> streamIds = new ArrayList<>();
+        streamIds.add("cast-stream");
+        peerConnection.addTrack(videoTrack, streamIds);
+    }
+
+    private void connectMqtt() throws Exception {
+        String clientId = "lou-cast-phone-" + UUID.randomUUID().toString().substring(0, 8);
+        mqtt = new MqttAsyncClient(BROKER, clientId, new MemoryPersistence());
+        mqtt.setCallback(new MqttCallback() {
+            @Override
+            public void connectionLost(Throwable cause) {
+                report("Connexion au service de signalisation perdue. "
+                        + "Vérifie le Wi-Fi, puis relance le partage.");
+            }
+
+            @Override
+            public void messageArrived(String topic, MqttMessage message) {
+                handleSignal(new String(message.getPayload(), StandardCharsets.UTF_8));
+            }
+
+            @Override
+            public void deliveryComplete(IMqttDeliveryToken token) {}
+        });
+        MqttConnectOptions options = new MqttConnectOptions();
+        options.setCleanSession(true);
+        options.setConnectionTimeout(15);
+        options.setKeepAliveInterval(30);
+        mqtt.connect(options, null, new IMqttActionListener() {
+            @Override
+            public void onSuccess(IMqttToken token) {
+                try {
+                    mqtt.subscribe(topicToPhone, 0);
+                } catch (Exception e) {
+                    report("Impossible de s'abonner au canal de la tablette.");
+                    return;
+                }
+                createOffer();
+            }
+
+            @Override
+            public void onFailure(IMqttToken token, Throwable e) {
+                report("Impossible de joindre le service de signalisation. "
+                        + "Vérifie la connexion internet du téléphone.");
+            }
+        });
+    }
+
+    private void createOffer() {
+        MediaConstraints constraints = new MediaConstraints();
+        constraints.mandatory.add(
+                new MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"));
+        constraints.mandatory.add(
+                new MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"));
+        peerConnection.createOffer(new SdpObserver() {
+            @Override
+            public void onCreateSuccess(SessionDescription sdp) {
+                peerConnection.setLocalDescription(new SimpleSdpObserver(), sdp);
+                try {
+                    JSONObject msg = new JSONObject();
+                    msg.put("type", "offer");
+                    msg.put("sdp", sdp.description);
+                    publish(msg);
+                    report("Connexion à la tablette (code " + code + ")…");
+                } catch (Exception e) {
+                    report("Erreur pendant l'envoi de l'offre de connexion.");
+                }
+            }
+
+            @Override
+            public void onCreateFailure(String error) {
+                report("Impossible de préparer la connexion vidéo : " + error);
+            }
+
+            @Override public void onSetSuccess() {}
+            @Override public void onSetFailure(String error) {}
+        }, constraints);
+    }
+
+    private void handleSignal(String payload) {
+        try {
+            JSONObject msg = new JSONObject(payload);
+            String type = msg.optString("type");
+            if ("answer".equals(type)) {
+                SessionDescription answer = new SessionDescription(
+                        SessionDescription.Type.ANSWER, msg.getString("sdp"));
+                peerConnection.setRemoteDescription(new SdpObserver() {
+                    @Override public void onCreateSuccess(SessionDescription sdp) {}
+                    @Override public void onCreateFailure(String error) {}
+                    @Override
+                    public void onSetSuccess() {
+                        remoteSet = true;
+                        synchronized (pendingCandidates) {
+                            for (IceCandidate c : pendingCandidates) {
+                                peerConnection.addIceCandidate(c);
+                            }
+                            pendingCandidates.clear();
+                        }
+                    }
+                    @Override
+                    public void onSetFailure(String error) {
+                        report("La tablette a répondu mais la connexion a échoué.");
+                    }
+                }, answer);
+            } else if ("ice".equals(type)) {
+                IceCandidate candidate = new IceCandidate(
+                        msg.optString("sdpMid", "0"),
+                        msg.optInt("sdpMLineIndex", 0),
+                        msg.getString("candidate"));
+                if (remoteSet) {
+                    peerConnection.addIceCandidate(candidate);
+                } else {
+                    synchronized (pendingCandidates) {
+                        pendingCandidates.add(candidate);
+                    }
+                }
+            } else if ("bye".equals(type)) {
+                report("La tablette a fermé la réception.");
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void publish(JSONObject msg) {
+        try {
+            if (mqtt != null && mqtt.isConnected()) {
+                MqttMessage message = new MqttMessage(
+                        msg.toString().getBytes(StandardCharsets.UTF_8));
+                message.setQos(0);
+                mqtt.publish(topicToTablet, message);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void report(String text) {
+        StatusListener listener = statusListener;
+        if (listener != null) listener.onStatus(text);
+    }
+
+    @Override
+    public void onDestroy() {
+        try {
+            if (mqtt != null) {
+                if (mqtt.isConnected()) {
+                    JSONObject bye = new JSONObject();
+                    bye.put("type", "bye");
+                    publish(bye);
+                    mqtt.disconnect();
+                }
+                mqtt.close();
+            }
+        } catch (Exception ignored) {
+        }
+        try { if (capturer != null) capturer.stopCapture(); } catch (Exception ignored) {}
+        try { if (capturer != null) capturer.dispose(); } catch (Exception ignored) {}
+        try { if (surfaceHelper != null) surfaceHelper.dispose(); } catch (Exception ignored) {}
+        try { if (peerConnection != null) peerConnection.close(); } catch (Exception ignored) {}
+        try { if (videoSource != null) videoSource.dispose(); } catch (Exception ignored) {}
+        try { if (factory != null) factory.dispose(); } catch (Exception ignored) {}
+        try { if (eglBase != null) eglBase.release(); } catch (Exception ignored) {}
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        started = false;
+        super.onDestroy();
+    }
+
+    private static class SimpleSdpObserver implements SdpObserver {
+        @Override public void onCreateSuccess(SessionDescription sdp) {}
+        @Override public void onCreateFailure(String error) {}
+        @Override public void onSetSuccess() {}
+        @Override public void onSetFailure(String error) {}
+    }
+}
