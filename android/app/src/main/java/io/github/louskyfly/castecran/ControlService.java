@@ -45,11 +45,13 @@ public class ControlService extends AccessibilityService {
     }
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private View blackOverlay;
-    private WindowManager.LayoutParams blackParams;
-    private boolean blackOverlayOn = false;
+    // Volatile : lus depuis le fil MQTT (commandes tablette),
+    // écrits depuis le fil principal (voile).
+    private volatile View blackOverlay;
+    private volatile WindowManager.LayoutParams blackParams;
+    private volatile boolean blackOverlayOn = false;
     private long lastBlackTapAt = 0;
-    private int gestureGeneration = 0;
+    private volatile int gestureGeneration = 0;
 
     public static boolean isEnabled() {
         return instance != null;
@@ -158,21 +160,40 @@ public class ControlService extends AccessibilityService {
         return blackOverlayOn;
     }
 
-    /** Laisse passer un geste de la tablette, puis rebloque les touches. */
-    private void letRemoteGestureThrough(long durationMs) {
-        if (!blackOverlayOn || blackOverlay == null || blackParams == null) return;
+    /**
+     * Exécute un geste de la tablette, voile noir ou pas, sans jamais
+     * le perdre. Sans voile : dispatch immédiat. Avec voile : le geste
+     * est dispatché dans le même passage du fil principal, APRÈS avoir
+     * rendu le voile non tactile. Avant, le voile devenait non tactile
+     * en asynchrone pendant que le geste partait tout de suite : le
+     * geste tapait dans le voile, qui le consommait — course perdue à
+     * tous les coups quand le processeur est ralenti (économie
+     * d'énergie, mode éco vidéo). Aucune attente d'image : le geste
+     * part dès le prochain tour du fil principal, puis le voile
+     * rebloque les touches du téléphone.
+     */
+    private void dispatchRemoteGesture(GestureDescription gesture, long durationMs) {
+        if (!blackOverlayOn || blackOverlay == null || blackParams == null) {
+            dispatchGesture(gesture, null, null);
+            return;
+        }
         final int generation = ++gestureGeneration;
         mainHandler.post(() -> {
-            if (blackOverlay == null || blackParams == null) return;
             WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-            if (wm == null) return;
-            blackParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-            try { wm.updateViewLayout(blackOverlay, blackParams); } catch (Exception ignored) {}
+            if (wm != null && blackOverlay != null && blackParams != null) {
+                blackParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                try { wm.updateViewLayout(blackOverlay, blackParams); } catch (Exception ignored) {}
+            }
+            // Geste dispatché seulement une fois le voile traversable,
+            // dans le même passage : impossible qu'il tape dans le voile.
+            dispatchGesture(gesture, null, null);
             mainHandler.postDelayed(() -> {
                 if (generation != gestureGeneration) return;
                 if (!blackOverlayOn || blackOverlay == null || blackParams == null) return;
+                WindowManager wm2 = (WindowManager) getSystemService(WINDOW_SERVICE);
+                if (wm2 == null) return;
                 blackParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-                try { wm.updateViewLayout(blackOverlay, blackParams); } catch (Exception ignored) {}
+                try { wm2.updateViewLayout(blackOverlay, blackParams); } catch (Exception ignored) {}
             }, durationMs + 140);
         });
     }
@@ -236,10 +257,10 @@ public class ControlService extends AccessibilityService {
         GestureDescription gesture = new GestureDescription.Builder()
                 .addStroke(new GestureDescription.StrokeDescription(path, 0, durationMs))
                 .build();
-        // Écran noir total : le voile laisse passer ce geste, puis rebloque.
-        letRemoteGestureThrough(durationMs);
         // Exécution immédiate, sans regroupement ni file d'attente maison.
-        dispatchGesture(gesture, null, null);
+        // Écran noir total : le voile est rendu traversable avant le
+        // dispatch, dans le même passage, puis rebloque (voir ci-dessus).
+        dispatchRemoteGesture(gesture, durationMs);
     }
 
     private float clamp01(double v) {

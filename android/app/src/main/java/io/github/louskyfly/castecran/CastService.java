@@ -426,14 +426,23 @@ public class CastService extends Service {
         if (idleMode == idle) return;
         idleMode = idle;
         if (!idle) forceNextFrame = true;
-        applySenderParams(idle);
+        // Réglage vidéo TOUJOURS asynchrone : applySenderParams est un
+        // appel natif WebRTC qui peut bloquer, surtout processeur ralenti
+        // en économie d'énergie. Il ne doit jamais retarder ni avaler
+        // une commande tactile : le mode éco ne concerne que la vidéo.
+        batteryHandler.post(() -> applySenderParams(idle));
     }
 
-    /** Une commande tactile réveille l'image avant même le geste. */
+    /**
+     * Une commande tactile réveille l'image avant même le geste, mais
+     * sans jamais attendre : on lève l'éco et on force la prochaine
+     * image tout de suite (volatile, instantané), le réglage encodeur
+     * suit en arrière-plan, et le geste part immédiatement après.
+     */
     private void wakeFromIdle() {
         lastControlAt = SystemClock.uptimeMillis();
-        if (idleMode) setIdleMode(false);
         forceNextFrame = true;
+        if (idleMode) setIdleMode(false);
     }
 
     /**
