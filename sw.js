@@ -1,5 +1,5 @@
 "use strict";
-const CACHE = "cast-ecran-v6";
+const CACHE = "cast-ecran-v7";
 const ASSETS = ["./", "index.html", "manifest.webmanifest", "icon.svg", "icon-192.png", "icon-512.png", "apple-touch-icon.png"];
 
 self.addEventListener("install", event => {

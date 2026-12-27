@@ -797,6 +797,9 @@ public class CastService extends Service {
                 stopSelf();
             } else if ("veil".equals(type)) {
                 setBlackTotal(msg.optBoolean("on", false));
+            } else if ("open-app".equals(type)) {
+                wakeFromIdle();
+                openApp(msg.optString("app", ""));
             } else if ("hello".equals(type)) {
                 // La tablette arrive ou revient : offre fraîche, toujours.
                 publishControlStatus();
@@ -813,6 +816,75 @@ public class CastService extends Service {
                 }
             }
         } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * Boutons Instagram / YouTube de la tablette : ouvre l'appli
+     * officielle sur ce téléphone, repli navigateur si elle est absente.
+     * Répond "app-status" pour le retour visuel sur la tablette.
+     */
+    private void openApp(String app) {
+        String pkg;
+        String label;
+        String web;
+        if ("instagram".equals(app)) {
+            pkg = "com.instagram.android";
+            label = "Instagram";
+            web = "https://www.instagram.com/";
+        } else if ("youtube".equals(app)) {
+            pkg = "com.google.android.youtube";
+            label = "YouTube";
+            web = "https://www.youtube.com/";
+        } else {
+            return;
+        }
+        boolean ok = false;
+        String via = null;
+        Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
+        if (launch != null) {
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ok = tryStartActivity(launch);
+            if (ok) via = "app";
+        }
+        if (!ok) {
+            Intent browser = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(web));
+            browser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ok = tryStartActivity(browser);
+            if (ok) via = "navigateur";
+        }
+        report(ok
+                ? label + " ouvert depuis la tablette"
+                        + ("navigateur".equals(via) ? " (dans le navigateur, appli absente)." : ".")
+                : "Impossible d'ouvrir " + label + " depuis la tablette. "
+                        + "Active le contrôle dans l'app, puis réessaie.");
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", "app-status");
+            msg.put("app", app);
+            msg.put("ok", ok);
+            if (via != null) msg.put("via", via);
+            publish(msg);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * Ouverture d'appli au maximum légal : contexte du service
+     * d'accessibilité s'il est activé (plus souvent autorisé depuis
+     * l'arrière-plan), sinon ce service.
+     */
+    private boolean tryStartActivity(Intent intent) {
+        try {
+            ControlService control = ControlService.getInstance();
+            if (control != null) {
+                control.startActivity(intent);
+            } else {
+                startActivity(intent);
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -869,6 +941,9 @@ public class CastService extends Service {
         try { if (eglBase != null) eglBase.release(); } catch (Exception ignored) {}
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         started = false;
+        // Cast fini : l'écoute de réveil repart si Lou l'a laissée activée,
+        // pour que la prochaine ouverture de la tablette réveille le téléphone.
+        ListenerService.startIfEnabled(this);
         super.onDestroy();
     }
 

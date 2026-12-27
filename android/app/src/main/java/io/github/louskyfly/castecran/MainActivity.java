@@ -30,6 +30,8 @@ import android.widget.Toast;
 public class MainActivity extends Activity {
 
     private static final int REQUEST_CAPTURE = 1001;
+    /** Réveil automatique : la tablette cherche ce téléphone. */
+    public static final String EXTRA_AUTO_WAKE = "auto-wake";
 
     private EditText codeInput;
     private TextView statusView;
@@ -38,6 +40,7 @@ public class MainActivity extends Activity {
     private Button stopButton;
     private Button controlButton;
     private Button forgetButton;
+    private Button listenButton;
     private TextView controlStatusView;
 
     private static final String PREFS = "cast-ecran";
@@ -141,6 +144,28 @@ public class MainActivity extends Activity {
         controlHelp.setTextSize(14);
         root.addView(controlHelp, topMargin());
 
+        listenButton = makeButton("", false);
+        listenButton.setOnClickListener(v -> toggleListening());
+        LinearLayout.LayoutParams listenLp = topMargin();
+        listenLp.topMargin = dp(26);
+        root.addView(listenButton, listenLp);
+
+        TextView listenHelp = new TextView(this);
+        listenHelp.setText("Réveil automatique : quand tu ouvres le site sur la "
+                + "tablette, ce téléphone réagit tout seul, l'app s'ouvre et la "
+                + "demande de partage d'écran apparaît. Android impose quand même "
+                + "de toucher « Commencer » sur sa fenêtre : aucune app ne peut "
+                + "accepter à ta place, c'est une protection du système. "
+                + "Si le cast tourne déjà, la reconnexion est immédiate, sans "
+                + "rien toucher. L'écoute est légère (notification discrète "
+                + "« Cast Écran prêt ») et se coupe ici ou dans la notification. "
+                + "Téléphone verrouillé ou app fermée de force par Android : "
+                + "tu recevras la notification de réveil, un toucher dessus "
+                + "lance la même chose.");
+        listenHelp.setTextColor(0xFF8A8A8A);
+        listenHelp.setTextSize(14);
+        root.addView(listenHelp, topMargin());
+
         forgetButton = makeButton("Oublier l'appairage", false);
         forgetButton.setVisibility(savedCode != null ? View.VISIBLE : View.GONE);
         forgetButton.setOnClickListener(v -> forgetPairing());
@@ -190,6 +215,70 @@ public class MainActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         setContentView(frame);
+        refreshListenButton();
+        ListenerService.startIfEnabled(this);
+        handleAutoWake(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleAutoWake(intent);
+    }
+
+    /**
+     * Réveil automatique : la tablette cherche ce téléphone, on lance
+     * directement la demande de partage. Reste le toucher « Commencer »
+     * sur la fenêtre Android, imposé par le système.
+     */
+    private void handleAutoWake(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra(EXTRA_AUTO_WAKE, false)) return;
+        intent.removeExtra(EXTRA_AUTO_WAKE);
+        if (CastService.isRunning()) {
+            setStatus("Cast déjà en cours : la tablette se reconnecte toute seule.");
+            return;
+        }
+        String code = ListenerService.savedCode(this);
+        if (code == null) {
+            setStatus("Ta tablette cherche ce téléphone, mais aucun appairage "
+                    + "n'est mémorisé : tape le code affiché sur la tablette.");
+            return;
+        }
+        codeInput.setText(code);
+        setStatus("Ta tablette cherche ce téléphone : touche « Commencer » "
+                + "sur la fenêtre Android pour lancer le cast.");
+        askCapture();
+    }
+
+    private void toggleListening() {
+        boolean target = !ListenerService.isListenEnabled(this);
+        ListenerService.setListenEnabled(this, target);
+        if (target) {
+            if (Build.VERSION.SDK_INT >= 33) {
+                requestPermissions(
+                        new String[]{"android.permission.POST_NOTIFICATIONS"}, 1002);
+            }
+            ListenerService.startIfEnabled(this);
+            setStatus(ListenerService.savedCode(this) != null
+                    ? "Réveil automatique activé : ouvre le site sur la tablette, "
+                            + "ce téléphone réagira tout seul. Il restera à toucher "
+                            + "« Commencer » sur la fenêtre Android."
+                    : "Réveil automatique activé. Il marchera dès le premier "
+                            + "appairage avec le code de la tablette.");
+        } else {
+            ListenerService.stop(this);
+            setStatus("Réveil automatique coupé. Pour caster, ouvre cette app "
+                    + "et touche « Partager mon écran ».");
+        }
+        refreshListenButton();
+    }
+
+    private void refreshListenButton() {
+        if (listenButton == null) return;
+        listenButton.setText(ListenerService.isListenEnabled(this)
+                ? "⏰ Réveil automatique : activé (couper)"
+                : "⏰ Réveil automatique : coupé (activer)");
     }
 
     private Button makeButton(String text, boolean primary) {
@@ -255,6 +344,9 @@ public class MainActivity extends Activity {
             startService(service);
         }
         casting = true;
+        // Pendant le cast, c'est CastService qui écoute : l'écoute de
+        // réveil se coupe pour économiser la batterie.
+        ListenerService.stop(this);
         shareButton.setEnabled(false);
         veilButton.setVisibility(View.VISIBLE);
         stopButton.setVisibility(View.VISIBLE);
@@ -269,6 +361,8 @@ public class MainActivity extends Activity {
         shareButton.setEnabled(true);
         veilButton.setVisibility(View.GONE);
         stopButton.setVisibility(View.GONE);
+        // L'écoute de réveil repart pour la prochaine ouverture tablette.
+        ListenerService.startIfEnabled(this);
         setStatus("Partage arrêté. Tu peux relancer quand tu veux.");
     }
 
@@ -369,6 +463,7 @@ public class MainActivity extends Activity {
     }
 
     private void forgetPairing() {
+        ListenerService.stop(this);
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .remove(PREF_CODE).apply();
         codeInput.setText("");
@@ -385,6 +480,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refreshControlStatus();
+        refreshListenButton();
         syncCastUi();
         CastService.setStatusListener(text -> {
             setStatus(text);

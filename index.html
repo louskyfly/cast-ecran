@@ -92,6 +92,10 @@
   #ctrlBar .sep { height: 1px; margin: 2px 10px; background: rgba(255,255,255,.18); }
   #ctrlEdge { position: absolute; right: 0; top: 0; bottom: 0; width: 34px; z-index: 5; display: none; }
   #ctrlEdge.on { display: block; }
+  @media (max-height: 760px) {
+    #ctrlBar button { width: 47px; height: 47px; }
+    #ctrlBar button svg { width: 23px; height: 23px; }
+  }
   @media (max-height: 560px) {
     #ctrlBar button { width: 44px; height: 44px; }
     #ctrlBar button svg { width: 22px; height: 22px; }
@@ -188,6 +192,9 @@
       <div class="sep"></div>
       <button id="btnSwipeUp" aria-label="Glisser vers le haut, vidéo suivante" title="Vidéo suivante"><svg viewBox="0 0 24 24"><path d="M12 19V6M6 11l6-6 6 6"/></svg></button>
       <button id="btnSwipeDown" aria-label="Glisser vers le bas, vidéo précédente" title="Vidéo précédente"><svg viewBox="0 0 24 24"><path d="M12 5v13M6 13l6 6 6-6"/></svg></button>
+      <div class="sep"></div>
+      <button id="btnOpenInstagram" aria-label="Ouvrir Instagram sur le téléphone" title="Instagram"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="5"/><circle cx="12" cy="12" r="3.6"/><circle cx="17.2" cy="6.8" r=".6" fill="currentColor" stroke="none"/></svg></button>
+      <button id="btnOpenYoutube" aria-label="Ouvrir YouTube sur le téléphone" title="YouTube"><svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="4"/><path d="M10.5 9.5l5 2.5-5 2.5z" fill="currentColor" stroke="none"/></svg></button>
       <div class="sep"></div>
       <button id="btnBlackTotal" aria-label="Écran noir total sur le téléphone" title="Écran noir total"><svg viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5z"/></svg></button>
       <button id="btnCtrlFullscreen" aria-label="Plein écran" title="Plein écran"><svg viewBox="0 0 24 24"><path d="M8 4H4v4M16 4h4v4M8 20H4v-4M16 20h4v-4"/></svg></button>
@@ -351,7 +358,7 @@ function startReceiver(forceNew) {
   $("bigCode").textContent = currentCode;
   $("stageEmpty").style.display = "flex";
   $("stageEmpty").textContent = paired
-    ? "En attente de ton téléphone… Ouvre l'APK Cast Écran et touche « Partager mon écran », la connexion se fait toute seule."
+    ? "Réveil du téléphone… S'il écoute, l'app s'ouvre toute seule chez lui : il restera à toucher « Commencer » sur sa fenêtre Android. Sinon, ouvre l'APK et touche « Partager mon écran »."
     : "En attente de l'écran du téléphone…";
   setStatus(paired ? "Recherche du téléphone…" : "Création du code…", "wait");
   if (typeof mqtt === "undefined") {
@@ -373,7 +380,7 @@ function startReceiver(forceNew) {
       if (live || announcedReady) return;
       announcedReady = true;
       setStatus(paired
-        ? "Recherche du téléphone… Ouvre l'APK et touche « Partager mon écran » : la connexion se fera toute seule, même sur des réseaux différents."
+        ? "Réveil du téléphone… S'il écoute, l'app s'ouvre toute seule chez lui, puis touche « Commencer » sur sa fenêtre Android. Sinon ouvre l'APK et touche « Partager mon écran ». Marche aussi sur des réseaux différents."
         : "Prêt. Tape le code " + currentCode + " dans l'APK Cast Écran sur ton téléphone, une seule fois.", "wait");
     });
     client.on("message", (t, payload) => {
@@ -504,6 +511,17 @@ async function handleSignal(msg) {
         : msg.error
           ? "Écran noir total impossible : active le contrôle dans l'APK, ou autorise la luminosité minimum quand l'APK le demande."
           : "En direct : touche l'image pour contrôler le téléphone.", blackTotal ? "ok" : "wait");
+    }
+  } else if (msg.type === "app-status") {
+    const label = msg.app === "instagram" ? "Instagram"
+      : msg.app === "youtube" ? "YouTube" : "L'appli";
+    if (live) {
+      setStatus(msg.ok
+        ? label + " ouvert sur le téléphone"
+            + (msg.via === "navigateur" ? " (dans le navigateur, appli absente)." : ".")
+        : "Impossible d'ouvrir " + label + " sur le téléphone. "
+            + "Active le contrôle dans l'APK, puis réessaie.",
+        msg.ok ? "ok" : "err");
     }
   } else if (msg.type === "control-status") {
     controlEnabled = !!msg.enabled;
@@ -810,6 +828,23 @@ function swipeButton(id, up) {
 }
 swipeButton("btnSwipeUp", true);
 swipeButton("btnSwipeDown", false);
+/* Ouvrir Instagram / YouTube sur le téléphone, retour visuel immédiat
+   puis confirmation du téléphone (message app-status). */
+function openAppButton(id, app, label) {
+  const el = $(id);
+  el.addEventListener("pointerdown", ev => ev.stopPropagation());
+  el.addEventListener("click", ev => {
+    ev.stopPropagation();
+    wakeCtrlBar();
+    if (!live) return;
+    el.classList.add("active");
+    setTimeout(() => el.classList.remove("active"), 900);
+    publish({ type: "open-app", app: app });
+    setStatus("Ouverture de " + label + " sur le téléphone…", "wait");
+  });
+}
+openAppButton("btnOpenInstagram", "instagram", "Instagram");
+openAppButton("btnOpenYoutube", "youtube", "YouTube");
 /* Écran noir total : le téléphone passe au minimum et bloque ses touches,
    la tablette garde l'image et le contrôle. Même bouton pour ressortir. */
 $("btnBlackTotal").addEventListener("pointerdown", ev => ev.stopPropagation());
